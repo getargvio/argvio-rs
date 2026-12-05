@@ -1,0 +1,585 @@
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
+//! # argvio-clap
+//!
+//! Wires [argvio](https://docs.rs/argvio) telemetry into a
+//! [clap](https://docs.rs/clap) command tree: command path, flags used (names
+//! only), exit code, latency, help usage, panics, classified errors and
+//! mistyped commands, captured with a few lines in `main`.
+//!
+//! ```no_run
+//! use argvio_clap::Telemetry;
+//! use clap::{Arg, Command};
+//!
+//! fn main() {
+//!     let cli = Command::new("mycli")
+//!         .version("1.4.0")
+//!         .subcommand(Command::new("deploy").arg(Arg::new("force").long("force").num_args(0)));
+//!
+//!     let client = argvio_clap::client_builder(&cli, std::env::var("ARGVIO_API_KEY").unwrap_or_default())
+//!         .endpoint("otel-collector.internal.example.com:4317")
+//!         .build(); // never fails: on a problem the client is a safe no-op
+//!     let telemetry = Telemetry::new(cli, &client);
+//!
+//!     // Like `Command::get_matches`: help, version and parse errors print and
+//!     // exit as usual, after being recorded and flushed.
+//!     let matches = telemetry.get_matches();
+//!
+//!     let result = telemetry.run(&matches, |_matches| -> Result<(), String> {
+//!         // ... dispatch to your subcommands ...
+//!         Ok(())
+//!     });
+//!
+//!     let _ = client.shutdown(); // flush before exiting
+//!     if result.is_err() {
+//!         std::process::exit(1);
+//!     }
+//! }
+//! ```
+//!
+//! # What clap lets us observe
+//!
+//! clap, unlike Cobra, has no hooks around a command's run function: parsing
+//! returns [`ArgMatches`] and *you* dispatch. So the integration is built from
+//! the three places a clap program naturally has:
+//!
+//! * **Parsing** ([`Telemetry::get_matches`], [`Telemetry::try_get_matches_from`]):
+//!   `--help` never produces matches, it returns an error of kind
+//!   `DisplayHelp`, which is recorded as help usage. An unknown subcommand is
+//!   an error of kind `InvalidSubcommand`, recorded as an unknown command with
+//!   the nearest of the CLI's own commands as a suggestion. Every other parse
+//!   error is left alone.
+//! * **Running** ([`Telemetry::run`]): wraps your handler to record the
+//!   session start, the invocation, the completed command with its latency and
+//!   exit code, a classified error if the handler returned one, and a panic.
+//! * **Exiting** ([`Telemetry::record_exit`], [`Telemetry::record_exit_error`]):
+//!   for handlers that end the process themselves.
+//!
+//! What the user typed is only ever read in memory to find the nearest
+//! registered command, by edit distance; it is never sent, logged or stored,
+//! and only that command's own name is reported.
+
+use std::collections::HashSet;
+use std::ffi::OsString;
+use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
+use std::time::{Duration, Instant};
+
+use argvio::{nearest_command, Client, ClientBuilder, CommandCandidate, CommandResult, ErrorCategory};
+use clap::error::{ContextKind, ContextValue, ErrorKind};
+use clap::parser::ValueSource;
+use clap::{ArgMatches, Command};
+
+/// Starts a [`ClientBuilder`] named and versioned after `root`
+/// (`Command::get_name` and `Command::get_version`), so neither is declared a
+/// second time. A command without a version is reported as `0.0.0`.
+pub fn client_builder(root: &Command, api_key: impl Into<String>) -> ClientBuilder {
+    ClientBuilder::new(api_key, root.get_name(), root.get_version().unwrap_or("0.0.0"))
+}
+
+/// The category and optional fixed-vocabulary reason an error is recorded with.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Classification {
+    /// The error's category.
+    pub category: ErrorCategory,
+    /// A finer, fixed-vocabulary cause within the category (`"no-token"`),
+    /// sent as `cli.error.reason` at `Basic` and above. Must be a fixed
+    /// identifier chosen in code, never derived from the error's text or from
+    /// user input; see [`Client::record_error_with_reason`].
+    pub reason: Option<&'static str>,
+}
+
+impl From<ErrorCategory> for Classification {
+    fn from(category: ErrorCategory) -> Self {
+        Classification { category, reason: None }
+    }
+}
+
+/// The reason panics are recorded under.
+const PANIC_REASON: &str = "panic";
+/// The exit code a panicking Rust process reports, matching its default.
+const PANIC_EXIT_CODE: i32 = 101;
+/// How long a panic waits for the flush before the panic continues.
+const PANIC_FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long help, version and parse errors wait for the flush before exiting.
+const EXIT_FLUSH_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Instruments a clap command tree. Holds a copy of the tree (to know its
+/// commands and flags) and the [`Client`] telemetry goes to.
+#[derive(Clone, Debug)]
+pub struct Telemetry {
+    client: Client,
+    root: Command,
+    capture_panics: bool,
+    capture_help: bool,
+    capture_unknown: bool,
+    capture_runs: bool,
+}
+
+impl Telemetry {
+    /// Instruments `root`, recording through `client`. A disabled client makes
+    /// every method here a plain pass-through.
+    pub fn new(root: Command, client: &Client) -> Telemetry {
+        Telemetry {
+            client: client.clone(),
+            root,
+            capture_panics: true,
+            capture_help: true,
+            capture_unknown: true,
+            capture_runs: true,
+        }
+    }
+
+    /// The client telemetry is recorded through.
+    pub fn client(&self) -> &Client {
+        &self.client
+    }
+
+    /// Stops recording a command that panics, which is otherwise recorded as
+    /// an internal error with exit code 101 (and flushed) before the panic
+    /// continues unchanged.
+    pub fn without_panic_capture(mut self) -> Self {
+        self.capture_panics = false;
+        self
+    }
+
+    /// Stops recording help usage.
+    pub fn without_help_capture(mut self) -> Self {
+        self.capture_help = false;
+        self
+    }
+
+    /// Stops recording unknown-command attempts.
+    pub fn without_unknown_command_capture(mut self) -> Self {
+        self.capture_unknown = false;
+        self
+    }
+
+    /// Makes [`run`](Self::run) a pure pass-through: nothing is recorded for
+    /// the command, for a CLI that records commands itself with
+    /// [`Client::record_command`].
+    pub fn without_run_capture(mut self) -> Self {
+        self.capture_runs = false;
+        self
+    }
+
+    // --- parsing ------------------------------------------------------------
+
+    /// Parses the process arguments like [`Command::get_matches`]: on `--help`,
+    /// `--version` or a parse error it prints and exits as clap would, after
+    /// recording what applies and flushing the client, since exiting skips any
+    /// shutdown you would do afterwards.
+    pub fn get_matches(&self) -> ArgMatches {
+        self.get_matches_from(std::env::args_os())
+    }
+
+    /// [`get_matches`](Self::get_matches) over explicit arguments, the first
+    /// of which is the binary name.
+    pub fn get_matches_from<I, T>(&self, args: I) -> ArgMatches
+    where
+        I: IntoIterator<Item = T>,
+        T: Into<OsString> + Clone,
+    {
+        match self.try_get_matches_from(args) {
+            Ok(m) => m,
+            Err(e) => {
+                let _ = self.client.shutdown_with_timeout(EXIT_FLUSH_TIMEOUT);
+                e.exit()
+            }
+        }
+    }
+
+    /// Parses `args` like [`Command::try_get_matches_from`], recording help
+    /// usage and unknown commands, and returns clap's result unchanged. The
+    /// error is yours to print and exit with; flush the client first.
+    pub fn try_get_matches_from<I, T>(&self, args: I) -> Result<ArgMatches, clap::Error>
+    where
+        I: IntoIterator<Item = T>,
+        T: Into<OsString> + Clone,
+    {
+        let args: Vec<OsString> = args.into_iter().map(Into::into).collect();
+        let result = self.root.clone().try_get_matches_from(args.clone());
+        if let Err(err) = &result {
+            // Whatever goes wrong while recording, the caller still gets
+            // clap's own error.
+            let _ = catch_unwind(AssertUnwindSafe(|| self.observe_parse_error(err, &args)));
+        }
+        result
+    }
+
+    fn observe_parse_error(&self, err: &clap::Error, args: &[OsString]) {
+        match err.kind() {
+            ErrorKind::DisplayHelp | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand if self.capture_help => {
+                let path = self.help_path(args);
+                self.client.record_session_start();
+                self.client.record_help_flag_usage(&path);
+            }
+            ErrorKind::InvalidSubcommand if self.capture_unknown => {
+                if let Some(ContextValue::String(typed)) = err.get(ContextKind::InvalidSubcommand) {
+                    self.record_unknown(args, typed);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The command path help was requested for: the registered subcommands
+    /// named on the command line, down as far as they go. `help <cmd>` counts
+    /// as help for `<cmd>`.
+    fn help_path(&self, args: &[OsString]) -> String {
+        let (_, tokens) = self.descend(args);
+        join_path(self.root.get_name(), &tokens)
+    }
+
+    /// Records an attempt at a command that doesn't exist, with the nearest of
+    /// the parent's commands as the suggestion. `typed` is used here and
+    /// nowhere else: it never leaves this function.
+    fn record_unknown(&self, args: &[OsString], typed: &str) {
+        let (parent, tokens) = self.descend(args);
+        let parent_path = join_path(self.root.get_name(), &tokens);
+        let candidates: Vec<CommandCandidate> = parent
+            .get_subcommands()
+            .filter(|c| !c.is_hide_set())
+            .flat_map(|c| {
+                let path = format!("{parent_path} {}", c.get_name());
+                std::iter::once(c.get_name().to_string())
+                    .chain(c.get_visible_aliases().map(str::to_string))
+                    .map(move |token| CommandCandidate::new(token, path.clone()))
+            })
+            .collect();
+        let suggestion = nearest_command(typed, &candidates).map(str::to_string);
+        // Registered on every attempt rather than once up front, so commands
+        // added after construction are known too. The attempt is rare.
+        self.client.set_known_commands(&command_paths(&self.root));
+        self.client.record_session_start();
+        self.client.record_unknown_command(suggestion.as_deref());
+    }
+
+    /// Walks `args` (binary name first) down the command tree, following only
+    /// tokens that name a registered subcommand or alias. Returns the deepest
+    /// command reached and the registered names on the way, never anything the
+    /// user typed. Stops at `--`.
+    fn descend<'a>(&'a self, args: &[OsString]) -> (&'a Command, Vec<String>) {
+        let mut cmd = &self.root;
+        let mut path = Vec::new();
+        for arg in args.iter().skip(1) {
+            let Some(token) = arg.to_str() else { continue };
+            if token == "--" {
+                break;
+            }
+            if token.starts_with('-') {
+                continue;
+            }
+            if let Some(sub) = cmd.find_subcommand(token) {
+                path.push(sub.get_name().to_string());
+                cmd = sub;
+            } else if token == "help" && cmd.find_subcommand("help").is_none() {
+                continue; // clap's built-in `help <cmd>`
+            }
+        }
+        (cmd, path)
+    }
+
+    // --- running ------------------------------------------------------------
+
+    /// Runs `handler` with `matches` and records the command: the session
+    /// start, the invocation (command path and the names of the flags the user
+    /// set), then the completed command with its latency and exit code, plus
+    /// an error of unknown category if the handler returned `Err` (see
+    /// [`run_classified`](Self::run_classified)). The handler's result is
+    /// returned unchanged. A panic is recorded as an internal error with exit
+    /// code 101, the client flushed, and the panic continues.
+    pub fn run<T, E>(&self, matches: &ArgMatches, handler: impl FnOnce(&ArgMatches) -> Result<T, E>) -> Result<T, E> {
+        self.run_classified(matches, handler, |_| Classification::default())
+    }
+
+    /// [`run`](Self::run), classifying the handler's error with `classify`
+    /// into the category (and optional reason) recorded on `cli.error.raised`.
+    /// The error's text is never sent and `classify` should not derive the
+    /// reason from it.
+    pub fn run_classified<T, E>(
+        &self,
+        matches: &ArgMatches,
+        handler: impl FnOnce(&ArgMatches) -> Result<T, E>,
+        classify: impl FnOnce(&E) -> Classification,
+    ) -> Result<T, E> {
+        if !self.capture_runs {
+            return handler(matches);
+        }
+        let (path, flags) = self.describe(matches);
+        self.client.record_session_start();
+        self.client.record_command_invocation(&path, &flags);
+        let start = Instant::now();
+        let started_at = std::time::SystemTime::now();
+
+        let outcome = catch_unwind(AssertUnwindSafe(|| handler(matches)));
+        let result = match outcome {
+            Ok(r) => r,
+            Err(payload) => {
+                if self.capture_panics {
+                    self.record_outcome(
+                        &path,
+                        &flags,
+                        started_at,
+                        start.elapsed(),
+                        PANIC_EXIT_CODE,
+                        Some(Classification { category: ErrorCategory::Internal, reason: Some(PANIC_REASON) }),
+                    );
+                    let _ = self.client.shutdown_with_timeout(PANIC_FLUSH_TIMEOUT);
+                }
+                resume_unwind(payload)
+            }
+        };
+        let (code, classification) = match &result {
+            Ok(_) => (0, None),
+            Err(e) => (1, Some(classify(e))),
+        };
+        self.record_outcome(&path, &flags, started_at, start.elapsed(), code, classification);
+        result
+    }
+
+    /// Records `matches`' command as having finished with `code`, for
+    /// handlers that end the process themselves (`std::process::exit`) from
+    /// inside: that bypasses [`run`](Self::run), so nothing would be recorded
+    /// otherwise. Call it right before exiting, after
+    /// [`record_session_start`](Client::record_session_start) has run (which
+    /// [`run`](Self::run) does), then flush the client since nothing
+    /// afterwards will:
+    ///
+    /// ```ignore
+    /// if failed {
+    ///     telemetry.record_exit(&matches, 1);
+    ///     let _ = client.shutdown();
+    ///     std::process::exit(1);
+    /// }
+    /// ```
+    ///
+    /// A non-zero code is also recorded as an error of unknown category; use
+    /// [`record_exit_error`](Self::record_exit_error) to classify it.
+    pub fn record_exit(&self, matches: &ArgMatches, code: i32) {
+        let classification = (code != 0).then(Classification::default);
+        self.record_exit_inner(matches, code, classification);
+    }
+
+    /// [`record_exit`](Self::record_exit) for a command that ends the process
+    /// after a failure, classified as `classification` instead of unknown. A
+    /// zero `code` with a classification still records the error.
+    pub fn record_exit_error(&self, matches: &ArgMatches, classification: Classification, code: i32) {
+        self.record_exit_inner(matches, code, Some(classification));
+    }
+
+    fn record_exit_inner(&self, matches: &ArgMatches, code: i32, classification: Option<Classification>) {
+        let (path, flags) = self.describe(matches);
+        self.record_outcome(&path, &flags, std::time::SystemTime::now(), Duration::ZERO, code, classification);
+    }
+
+    fn record_outcome(
+        &self,
+        path: &str,
+        flags: &[String],
+        start: std::time::SystemTime,
+        duration: Duration,
+        exit_code: i32,
+        error: Option<Classification>,
+    ) {
+        self.client.record_command(CommandResult {
+            path: path.to_string(),
+            flag_names: flags.to_vec(),
+            start: Some(start),
+            duration,
+            exit_code,
+        });
+        if let Some(c) = error {
+            match c.reason {
+                Some(reason) => self.client.record_error_with_reason(path, c.category, reason),
+                None => self.client.record_error(path, c.category),
+            }
+        }
+    }
+
+    /// The command path and the flag names set on the command line for the
+    /// command `matches` selected.
+    fn describe(&self, matches: &ArgMatches) -> (String, Vec<String>) {
+        let mut tokens = Vec::new();
+        let mut flags: Vec<String> = Vec::new();
+        let mut seen = HashSet::new();
+        let (mut cmd, mut m) = (&self.root, matches);
+        loop {
+            for arg in cmd.get_arguments() {
+                if arg.is_positional() || !is_set_on_command_line(m, arg.get_id().as_str()) {
+                    continue;
+                }
+                let name = flag_name(arg);
+                if seen.insert(name.clone()) {
+                    flags.push(name);
+                }
+            }
+            // Only descend into subcommands the CLI registered: with
+            // `allow_external_subcommands` the name is what the user typed.
+            let Some((name, sub_matches)) = m.subcommand() else { break };
+            let Some(sub) = cmd.find_subcommand(name) else { break };
+            tokens.push(sub.get_name().to_string());
+            cmd = sub;
+            m = sub_matches;
+        }
+        (join_path(self.root.get_name(), &tokens), flags)
+    }
+}
+
+fn join_path(root_name: &str, tokens: &[String]) -> String {
+    std::iter::once(root_name).chain(tokens.iter().map(String::as_str)).collect::<Vec<_>>().join(" ")
+}
+
+fn is_set_on_command_line(m: &ArgMatches, id: &str) -> bool {
+    m.try_contains_id(id).unwrap_or(false) && m.value_source(id) == Some(ValueSource::CommandLine)
+}
+
+/// A flag's name for telemetry: its long name without dashes, else its short
+/// name, else its id. Always something the CLI's author wrote in code.
+fn flag_name(arg: &clap::Arg) -> String {
+    arg.get_long()
+        .map(str::to_string)
+        .or_else(|| arg.get_short().map(String::from))
+        .unwrap_or_else(|| arg.get_id().to_string())
+}
+
+/// The command path of `cmd` and of every command below it.
+fn command_paths(root: &Command) -> Vec<String> {
+    fn walk(cmd: &Command, prefix: &str, out: &mut Vec<String>) {
+        out.push(prefix.to_string());
+        for sub in cmd.get_subcommands() {
+            walk(sub, &format!("{prefix} {}", sub.get_name()), out);
+        }
+    }
+    let mut out = Vec::new();
+    walk(root, root.get_name(), &mut out);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Arg;
+
+    use super::*;
+
+    fn cli() -> Command {
+        Command::new("mycli")
+            .version("1.4.0")
+            .arg(Arg::new("verbose").long("verbose").short('v').num_args(0).global(true))
+            .subcommand(
+                Command::new("deploy")
+                    .alias("ship")
+                    .arg(Arg::new("force").long("force").num_args(0))
+                    .arg(Arg::new("region").long("region").env("MYCLI_REGION_TEST_UNSET").num_args(1))
+                    .arg(Arg::new("target").index(1))
+                    .subcommand(Command::new("push").arg(Arg::new("tag").short('t').num_args(1))),
+            )
+            .subcommand(Command::new("status"))
+            .subcommand(Command::new("secret-admin").hide(true))
+    }
+
+    fn telemetry() -> Telemetry {
+        Telemetry::new(cli(), &Client::disabled())
+    }
+
+    fn describe(args: &[&str]) -> (String, Vec<String>) {
+        let t = telemetry();
+        let m = t.root.clone().try_get_matches_from(args.iter().copied()).unwrap();
+        t.describe(&m)
+    }
+
+    #[test]
+    fn describes_the_command_path() {
+        assert_eq!(describe(&["mycli"]).0, "mycli");
+        assert_eq!(describe(&["mycli", "status"]).0, "mycli status");
+        assert_eq!(describe(&["mycli", "deploy", "push"]).0, "mycli deploy push");
+        assert_eq!(
+            describe(&["mycli", "ship", "push"]).0,
+            "mycli deploy push",
+            "aliases resolve to the registered name"
+        );
+    }
+
+    #[test]
+    fn flag_names_only_never_values_or_positionals() {
+        let (_, flags) = describe(&["mycli", "deploy", "--force", "--region", "eu-secret-1", "my-target"]);
+        assert_eq!(flags, vec!["force", "region"]);
+    }
+
+    #[test]
+    fn short_and_global_flags_are_named_once() {
+        let (path, flags) = describe(&["mycli", "-v", "deploy", "push", "-t", "v1", "--verbose"]);
+        assert_eq!(path, "mycli deploy push");
+        assert_eq!(flags, vec!["verbose", "t"]);
+    }
+
+    #[test]
+    fn flags_from_env_or_defaults_are_not_the_user_setting_them() {
+        std::env::set_var("MYCLI_REGION_TEST_SET", "x");
+        let cmd = Command::new("c").arg(Arg::new("region").long("region").env("MYCLI_REGION_TEST_SET").num_args(1));
+        let t = Telemetry::new(cmd, &Client::disabled());
+        let m = t.root.clone().try_get_matches_from(["c"]).unwrap();
+        assert!(m.contains_id("region"));
+        assert!(t.describe(&m).1.is_empty());
+    }
+
+    #[test]
+    fn external_subcommand_names_are_never_reported() {
+        let cmd = Command::new("c").allow_external_subcommands(true).subcommand(Command::new("known"));
+        let t = Telemetry::new(cmd, &Client::disabled());
+        let m = t.root.clone().try_get_matches_from(["c", "my-secret-plugin", "--token", "hunter2"]).unwrap();
+        assert_eq!(t.describe(&m).0, "c");
+    }
+
+    #[test]
+    fn help_path_follows_registered_commands_only() {
+        let t = telemetry();
+        let path = |a: &[&str]| t.help_path(&a.iter().map(OsString::from).collect::<Vec<_>>());
+        assert_eq!(path(&["mycli", "--help"]), "mycli");
+        assert_eq!(path(&["mycli", "deploy", "--help"]), "mycli deploy");
+        assert_eq!(path(&["mycli", "deploy", "push", "-h"]), "mycli deploy push");
+        assert_eq!(path(&["mycli", "help", "deploy"]), "mycli deploy");
+        assert_eq!(path(&["mycli", "deploy", "--region", "nowhere", "--help"]), "mycli deploy");
+        assert_eq!(path(&["mycli", "--help", "--", "status"]), "mycli");
+    }
+
+    #[test]
+    fn command_table_lists_every_command() {
+        assert_eq!(
+            command_paths(&cli()),
+            vec!["mycli", "mycli deploy", "mycli deploy push", "mycli status", "mycli secret-admin"]
+        );
+    }
+
+    #[test]
+    fn client_builder_uses_the_commands_name_and_version() {
+        let b = client_builder(&cli(), "key");
+        assert!(format!("{b:?}").contains("mycli") && format!("{b:?}").contains("1.4.0"));
+        assert!(!format!("{b:?}").contains("key"), "the API key is never printed");
+    }
+
+    #[test]
+    fn handler_results_pass_through_unchanged() {
+        let t = telemetry();
+        let m = t.root.clone().try_get_matches_from(["mycli", "status"]).unwrap();
+        assert_eq!(t.run(&m, |_| Ok::<_, String>(7)), Ok(7));
+        assert_eq!(t.run(&m, |_| Err::<i32, _>("bad".to_string())), Err("bad".to_string()));
+    }
+
+    #[test]
+    fn panics_continue_after_being_recorded() {
+        let t = telemetry();
+        let m = t.root.clone().try_get_matches_from(["mycli", "status"]).unwrap();
+        let r = catch_unwind(AssertUnwindSafe(|| t.run(&m, |_| -> Result<(), ()> { panic!("handler bug") })));
+        assert!(r.is_err(), "the original panic must continue");
+    }
+
+    #[test]
+    fn parse_errors_come_back_unchanged() {
+        let t = telemetry();
+        let err = t.try_get_matches_from(["mycli", "--no-such-flag"]).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::UnknownArgument);
+        let err = t.try_get_matches_from(["mycli", "deploi"]).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidSubcommand);
+        let err = t.try_get_matches_from(["mycli", "--help"]).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::DisplayHelp);
+    }
+}

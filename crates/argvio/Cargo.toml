@@ -1,0 +1,40 @@
+[package]
+name = "argvio"
+description = "Rust SDK for emitting CLI usage telemetry to Argvio's ingest server, with a client-enforced consent tier model"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+readme = "../../README.md"
+keywords = ["cli", "telemetry", "opentelemetry", "otlp", "consent"]
+categories = ["command-line-interface", "development-tools"]
+build = "build.rs"
+
+[features]
+default = ["tls"]
+# TLS for https:// collectors, over both gRPC and OTLP/HTTP. Without it only
+# plaintext (`http://` or `with_insecure`) endpoints work.
+tls = ["opentelemetry-otlp/tls-aws-lc", "opentelemetry-otlp/tls-roots", "dep:reqwest"]
+
+[dependencies]
+opentelemetry.workspace = true
+opentelemetry_sdk.workspace = true
+opentelemetry-otlp.workspace = true
+tokio.workspace = true
+http = "1"
+getrandom = "0.3"
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "rustls"], optional = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3"
+prost = "0.14"
+opentelemetry-proto = { version = "0.33", default-features = false, features = ["gen-tonic", "trace", "metrics", "logs"] }
+tonic = "0.14"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "macros"] }
+
+[lints]
+workspace = true

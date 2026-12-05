@@ -1,0 +1,22 @@
+[package]
+name = "argvio-clap"
+description = "clap integration for the argvio telemetry SDK: automatic command, flag, help and unknown-command capture"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+readme = "../../README.md"
+keywords = ["cli", "telemetry", "clap", "opentelemetry", "consent"]
+categories = ["command-line-interface", "development-tools"]
+
+[dependencies]
+argvio.workspace = true
+clap.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
+clap = { workspace = true, features = ["env", "help", "usage", "suggestions"] }
+
+[lints]
+workspace = true
