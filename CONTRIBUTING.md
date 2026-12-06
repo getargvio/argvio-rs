@@ -62,5 +62,21 @@ clap 4.
 
 ## Releases
 
-Maintainers cut releases (`argvio` first, then `argvio-clap`, which depends on
-it); please don't bump versions or tag releases in a PR.
+Releases are automated with [release-plz](https://release-plz.dev): please don't
+bump versions, edit changelogs or tag releases in a PR.
+
+- Write commits as [conventional commits](https://www.conventionalcommits.org)
+  (`feat:`, `fix:`, `feat!:` for a breaking change). They decide the next
+  version and become the changelog.
+- On every push to `main`, release-plz opens or updates a release PR with the new
+  versions and each crate's `CHANGELOG.md`. A maintainer reviews and merges it.
+- Merging it publishes `argvio` and then `argvio-clap` to crates.io (in that
+  order, since the second depends on the first) and creates a git tag and GitHub
+  release for each.
+- A breaking change to a library's public API fails the release PR
+  (`cargo-semver-checks`) unless the version bump is a breaking one.
+
+Maintainers: the repository needs a `CARGO_REGISTRY_TOKEN` secret (scopes
+`publish-new` and `publish-update`), and Settings → Actions → General →
+"Allow GitHub Actions to create and approve pull requests". See
+`release-plz.toml` for the configuration.

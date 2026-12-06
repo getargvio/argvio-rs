@@ -1,0 +1,18 @@
+# Release automation: https://release-plz.dev/docs/config
+#
+# release-plz opens (and keeps updating) a release PR that bumps versions and
+# writes each crate's CHANGELOG.md from conventional commits. Merging that PR
+# publishes the crates to crates.io, in dependency order (argvio, then
+# argvio-clap), and creates one git tag and GitHub release per crate
+# (`argvio-v0.2.0`, `argvio-clap-v0.2.0`).
+
+[workspace]
+# Only publish when the release PR is merged, never on an ordinary push to
+# main: a push that happens to contain an unpublished version must not reach
+# crates.io by accident. (GitHub only; the PR branch starts with `release-plz-`.)
+release_always = false
+
+# Fail the release PR on an accidental breaking change to a library's public API.
+semver_check = true
+
+pr_labels = ["release"]
