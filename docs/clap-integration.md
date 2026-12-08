@@ -102,6 +102,29 @@ has to be a fixed identifier written in code; it must match
 and `without_run_capture` (a pure pass-through, for CLIs that call
 `Client::record_command` themselves).
 
+## Long-running commands
+
+Mark the subcommands that run until stopped (`serve`, a daemon, a watcher):
+
+```rust
+let telemetry = Telemetry::new(cli(), &client)
+    .service("serve")
+    .service("db watch")
+    .service_options(ServiceOptions::default().heartbeat_interval(Duration::from_secs(300)));
+```
+
+`run` then reports them as service runs (`Client::start_service`) instead of
+commands: the run starts before the handler and stops when it returns.
+
+| The handler | Stop reason | Error recorded |
+|---|---|---|
+| returns `Ok` | `shutdown` | no |
+| returns `Err` | `error` | yes, classified as usual |
+| panics | `panic` | yes, reason `panic` (unless panic capture is off) |
+
+No command span or completed event is sent for them; the invocation event still
+is.
+
 ## What it does not capture
 
 - Flag **values**, positional arguments and environment values, at any tier.

@@ -6,9 +6,11 @@ use crate::tier::Tier;
 
 /// Resolves the consent tier that should be used for the current process.
 ///
-/// Implementations are consulted once per client (cached for the process
-/// lifetime: consent is not expected to change mid-invocation of a
-/// short-lived CLI command). They must not block indefinitely; the client
+/// Implementations are consulted once when the client is built, and again at
+/// every heartbeat of a long-running command
+/// ([`Client::start_service`](crate::Client::start_service)), where a lower
+/// tier than the one in force applies from then on and a higher one is
+/// ignored until restart. They must not block indefinitely; the client
 /// applies a 2 second timeout when it calls [`resolve`](Self::resolve). A
 /// provider that errors, panics or times out makes the client fail closed to
 /// [`Tier::Anonymous`].

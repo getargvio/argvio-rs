@@ -60,6 +60,7 @@ mod options;
 mod otlp;
 mod resource;
 mod safety;
+mod service;
 mod session_state;
 mod startup;
 mod suggest;
@@ -80,6 +81,7 @@ pub use environment::{
     TERMINAL_WEZTERM, TERMINAL_WINDOWS_TERMINAL,
 };
 pub use error::Error;
+pub use install::INSTALL_ID_ENV_VAR;
 pub use metrics::{CounterHandle, DurationHandle, MetricOptions, Unit, ValueHandle};
 pub use options::{
     ClientBuilder, DEFAULT_AUTH_HEADER, DEFAULT_EXPORT_TIMEOUT, DEFAULT_QUEUE_SIZE, DEFAULT_SHUTDOWN_TIMEOUT,
@@ -89,6 +91,12 @@ pub use resource::{
     RESOURCE_ATTR_VCS_REVISION,
 };
 pub use safety::Stats;
+pub use service::{
+    detect_deployment, DeploymentKind, Service, ServiceOptions, StopReason, ATTR_DEPLOYMENT_KIND, ATTR_RSS_BYTES,
+    ATTR_SERVICE_HEARTBEAT_INTERVAL, ATTR_SERVICE_STOP_REASON, ATTR_SERVICE_UPTIME_MS, DEFAULT_HEARTBEAT_INTERVAL,
+    EVENT_SERVICE_HEARTBEAT, EVENT_SERVICE_STARTED, EVENT_SERVICE_STOPPED, MAX_HEARTBEAT_INTERVAL,
+    MIN_HEARTBEAT_INTERVAL,
+};
 pub use session_state::{AuthState, MAX_CONFIG_CUSTOMIZED_COUNT};
 pub use startup::mark_process_start;
 pub use suggest::{nearest_command, CommandCandidate};
