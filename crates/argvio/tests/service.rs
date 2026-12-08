@@ -173,3 +173,32 @@ fn install_id_from_the_environment() {
     assert_eq!(attr_map(&started[0].attributes)[ATTR_INSTALL_ID], "6f1c2e5a-0b7d-4c3e-9a8b-1d2e3f4a5b6c");
     assert!(!dir.path().join("install-id").exists());
 }
+
+#[test]
+fn operations_are_aggregated_with_the_service_command() {
+    use opentelemetry_proto::tonic::metrics::v1::metric::Data;
+    let collector = Collector::start();
+    let dir = tempfile::tempdir().unwrap();
+    let client = client(&collector, StaticProvider(Tier::Anonymous), dir.path());
+    let svc = client.start_service("mycli serve", ServiceOptions::default());
+    for _ in 0..3 {
+        client.record_operation("GET /users/{id}", OperationKind::Http, Outcome::Ok, Duration::from_millis(20));
+    }
+    client.record_operation("/users?id=1", OperationKind::Http, Outcome::Ok, Duration::from_millis(1)); // invalid
+    svc.stop(StopReason::Shutdown, 0);
+    client.shutdown().unwrap();
+
+    let mut points = Vec::new();
+    for m in collector.metrics().into_iter().filter(|m| m.name == METRIC_OPERATION_DURATION) {
+        let Some(Data::Histogram(h)) = m.data else { panic!("operations are a histogram") };
+        assert_eq!(h.aggregation_temporality, 1, "delta");
+        points.extend(h.data_points);
+    }
+    assert_eq!(points.len(), 1, "one data point for three calls; the invalid name dropped");
+    let attrs = attr_map(&points[0].attributes);
+    assert_eq!(points[0].count, 3);
+    assert_eq!(attrs[ATTR_OPERATION_NAME], "GET /users/{id}");
+    assert_eq!(attrs[ATTR_OPERATION_KIND], "http");
+    assert_eq!(attrs[ATTR_OPERATION_OUTCOME], "ok");
+    assert_eq!(attrs[ATTR_COMMAND_NAME], "serve");
+}

@@ -26,6 +26,7 @@ use crate::consent_env::is_do_not_track_requested;
 use crate::environment::read_session_environment;
 use crate::error::Error;
 use crate::install::{load_or_create_install_id, new_session_id, resolve_install_id_path, InstallIdPath};
+use crate::operation::{OperationNames, METRIC_OPERATION_DURATION};
 use crate::options::{ClientBuilder, OTEL_ENDPOINT_ENV_VAR};
 use crate::otlp::{build_exporters, ExporterConfig};
 use crate::resource::build_resource;
@@ -57,6 +58,7 @@ pub(crate) struct Instruments {
     pub(crate) counter: Counter<u64>,
     pub(crate) measure: Histogram<f64>,
     pub(crate) value: Histogram<f64>,
+    pub(crate) operation: Histogram<f64>,
 }
 
 /// Everything a record needs. Shared by the [`Client`] handles and, weakly, by
@@ -92,9 +94,10 @@ pub(crate) struct Core {
     install_loading: AtomicBool,
     session_id: OnceLock<String>,
     session_started: OnceFlag,
-    current_command: RwLock<Option<Arc<str>>>,
+    pub(crate) current_command: RwLock<Option<Arc<str>>>,
     activated: Mutex<HashSet<String>>,
     known_commands: RwLock<Option<HashSet<String>>>,
+    pub(crate) operation_names: OperationNames,
     shut_down: AtomicBool,
 
     init_error: Option<Error>,
@@ -166,6 +169,7 @@ impl Core {
             current_command: RwLock::new(None),
             activated: Mutex::new(HashSet::new()),
             known_commands: RwLock::new(None),
+            operation_names: OperationNames::default(),
             shut_down: AtomicBool::new(false),
             init_error,
         }
@@ -493,6 +497,12 @@ fn build_checked(mut builder: ClientBuilder) -> Client {
             .with_description("Vendor-defined duration.")
             .with_boundaries(MEASURE_BUCKETS_MS.to_vec())
             .build(),
+        operation: meter
+            .f64_histogram(METRIC_OPERATION_DURATION)
+            .with_unit("ms")
+            .with_description("Operations a long-running process handled.")
+            .with_boundaries(MEASURE_BUCKETS_MS.to_vec())
+            .build(),
         value: meter
             .f64_histogram(METRIC_VALUE)
             .with_unit("1")
@@ -534,6 +544,7 @@ fn build_checked(mut builder: ClientBuilder) -> Client {
         current_command: RwLock::new(None),
         activated: Mutex::new(HashSet::new()),
         known_commands: RwLock::new(None),
+        operation_names: OperationNames::default(),
         shut_down: AtomicBool::new(false),
         init_error: None,
     });

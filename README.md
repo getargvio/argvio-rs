@@ -237,6 +237,33 @@ set `ARGVIO_INSTALL_ID` to a UUID that stays the same for the deployment.
 Metrics are exported as deltas, so a process that exports every period never
 has the same count added twice.
 
+### Operations
+
+A long-running process handles many operations: HTTP routes, RPC methods,
+jobs. `record_operation` aggregates them in the process (a histogram per name,
+kind and outcome, exported periodically), so a call per request is cheap and
+never sends one record per request:
+
+```rust
+client.record_operation("job.reindex", OperationKind::Job, Outcome::Ok, elapsed);
+```
+
+The `argvio-tower` crate records them for any tower service:
+
+```rust
+// axum (feature "axum"): named after the matched route, "GET /users/{id}".
+let app = Router::new().route("/users/{id}", get(user)).layer(OperationLayer::http(client.clone()));
+// tonic: named after the method, "/pkg.Users/Get", outcome from grpc-status.
+Server::builder().layer(OperationLayer::grpc(client.clone())).add_service(svc);
+```
+
+> **Operation names are templates.** They are accepted at every tier, so a
+> name must come from the product's code or router, never a concrete path or
+> query string. Names failing the server's pattern are dropped; past 200
+> distinct names in a process, new ones are recorded as `other`. Requests that
+> match no route are recorded as `unmatched`, calls whose future is dropped as
+> `canceled`.
+
 ## Pointing at a collector
 
 There is no hosted default endpoint: pass `.endpoint(..)` explicitly. If it's

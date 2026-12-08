@@ -274,6 +274,9 @@ impl Client {
             return svc;
         }
         self.record_session_start();
+        if let Ok(mut current) = self.core.current_command.write() {
+            *current = Some(Arc::from(svc.command.as_str()));
+        }
         let deployment = options.deployment.unwrap_or_else(detect_deployment);
         let mut attrs = svc.base_attrs();
         attrs.push(KeyValue::new(ATTR_DEPLOYMENT_KIND, deployment.as_str()));

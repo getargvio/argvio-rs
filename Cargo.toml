@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/argvio", "crates/argvio-clap"]
+members = ["crates/argvio", "crates/argvio-clap", "crates/argvio-tower"]
 
 [workspace.package]
 version = "0.1.0"
