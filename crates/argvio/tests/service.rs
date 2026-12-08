@@ -202,3 +202,80 @@ fn operations_are_aggregated_with_the_service_command() {
     assert_eq!(attrs[ATTR_OPERATION_OUTCOME], "ok");
     assert_eq!(attrs[ATTR_COMMAND_NAME], "serve");
 }
+
+#[test]
+fn settings_are_sent_at_start_and_on_report() {
+    let collector = Collector::start();
+    let dir = tempfile::tempdir().unwrap();
+    let client = client(&collector, StaticProvider(Tier::Basic), dir.path());
+    let svc = client.start_service(
+        "mycli serve",
+        ServiceOptions::default()
+            .setting("storage", "postgres")
+            .setting("tls", "on")
+            .setting("url", "https://db.internal:5432")
+            .setting("Bad Key", "on"),
+    );
+    let logs = collector.logs();
+    let config = log_named(&logs, EVENT_SERVICE_CONFIG);
+    assert_eq!(config.len(), 1, "flushed with the start");
+    let attrs = attr_map(&config[0].attributes);
+    assert_eq!(attrs[&format!("{ATTR_SETTING_PREFIX}storage")], "postgres");
+    assert_eq!(attrs[&format!("{ATTR_SETTING_PREFIX}tls")], "on");
+    assert_eq!(attrs.keys().filter(|k| k.starts_with(ATTR_SETTING_PREFIX)).count(), 2);
+    assert!(has_attr(&config[0].attributes, ATTR_SESSION_ID));
+    assert!(!has_attr(&config[0].attributes, ATTR_SERVICE_HEARTBEAT_INTERVAL));
+
+    let many: Vec<(String, &str)> = (0..MAX_SETTINGS + 5).map(|i| (format!("k{i:02}"), "on")).collect();
+    svc.report_settings(many);
+    let logs = collector.logs();
+    let config = log_named(&logs, EVENT_SERVICE_CONFIG);
+    assert_eq!(config.len(), 2);
+    let second = attr_map(&config[1].attributes);
+    assert_eq!(second.keys().filter(|k| k.starts_with(ATTR_SETTING_PREFIX)).count(), MAX_SETTINGS);
+    assert!(!second.contains_key(&format!("{ATTR_SETTING_PREFIX}k{MAX_SETTINGS}")));
+
+    svc.stop(StopReason::Shutdown, 0);
+    svc.report_settings([("storage", "sqlite")]);
+    client.shutdown().unwrap();
+    assert_eq!(log_named(&collector.logs(), EVENT_SERVICE_CONFIG).len(), 2, "nothing after stop");
+}
+
+#[test]
+fn gauges_are_sampled_at_each_heartbeat() {
+    use opentelemetry_proto::tonic::metrics::v1::metric::Data;
+    let collector = Collector::start();
+    let dir = tempfile::tempdir().unwrap();
+    let client = client(&collector, StaticProvider(Tier::Anonymous), dir.path());
+    let open = Arc::new(AtomicU8::new(3));
+    let reading = open.clone();
+    let svc = client.start_service(
+        "mycli serve",
+        ServiceOptions::default()
+            .gauge("conns.open", Unit::Count, move || f64::from(reading.load(Ordering::SeqCst)))
+            .gauge("queue.bytes", Unit::Bytes, || 2048.0)
+            .gauge("broken", Unit::Count, || panic!("no reading"))
+            .gauge("nan", Unit::Count, || f64::NAN),
+    );
+    svc.heartbeat();
+    open.store(5, Ordering::SeqCst);
+    svc.heartbeat();
+    svc.stop(StopReason::Shutdown, 0);
+    client.shutdown().unwrap();
+
+    let mut samples = std::collections::HashMap::<String, (u64, f64, String)>::new();
+    for m in collector.metrics().into_iter().filter(|m| m.name == METRIC_VALUE) {
+        let Some(Data::Histogram(h)) = m.data else { panic!("values are a histogram") };
+        for p in h.data_points {
+            let attrs = attr_map(&p.attributes);
+            let e = samples.entry(attrs[ATTR_VALUE_NAME].clone()).or_default();
+            e.0 += p.count;
+            e.1 += p.sum.unwrap_or(0.0);
+            e.2 = attrs[ATTR_VALUE_UNIT].clone();
+        }
+    }
+    assert_eq!(samples["conns.open"].0, 2);
+    assert_eq!(samples["conns.open"].1, 8.0, "3 then 5");
+    assert_eq!(samples["queue.bytes"].2, "By");
+    assert!(!samples.contains_key("broken") && !samples.contains_key("nan"));
+}
