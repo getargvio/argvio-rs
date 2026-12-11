@@ -3,14 +3,14 @@ resolver = "2"
 members = ["crates/argvio", "crates/argvio-clap", "crates/argvio-tower"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/getargvio/argvio-rs"
 authors = ["getargvio"]
 
 [workspace.dependencies]
-argvio = { path = "crates/argvio", version = "0.1.0" }
+argvio = { path = "crates/argvio", version = "0.1.1" }
 opentelemetry = { version = "0.33", default-features = false, features = ["trace", "metrics", "logs"] }
 opentelemetry_sdk = { version = "0.33", default-features = false, features = ["trace", "metrics", "logs"] }
 opentelemetry-otlp = { version = "0.33", default-features = false, features = ["trace", "metrics", "logs", "grpc-tonic", "http-proto", "reqwest-blocking-client"] }

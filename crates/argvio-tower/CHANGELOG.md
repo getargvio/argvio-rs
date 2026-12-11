@@ -1,0 +1,20 @@
+# Changelog
+
+All notable changes to this project will be documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+## [0.1.1](https://github.com/getargvio/argvio-rs/compare/argvio-tower-v0.1.0...argvio-tower-v0.1.1) - 2026-12-11
+
+### Added
+
+- service configuration snapshot and sampled gauges
+- record operations handled by long-running processes
+- service mode for long-running commands
+
+### Other
+
+- Add the Rust SDK: argvio core crate and argvio-clap integration

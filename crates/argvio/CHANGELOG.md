@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.1](https://github.com/getargvio/argvio-rs/compare/argvio-v0.1.0...argvio-v0.1.1) - 2026-12-11
+
+### Added
+
+- service configuration snapshot and sampled gauges
+- record operations handled by long-running processes
+- service mode for long-running commands
+
 ## [0.1.0](https://github.com/getargvio/argvio-rs/releases/tag/argvio-v0.1.0) - 2026-12-06
 
 ### Other
