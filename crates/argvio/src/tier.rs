@@ -60,6 +60,16 @@ impl Tier {
     pub fn allows(self, required: Tier) -> bool {
         self >= required
     }
+
+    /// The tier stored as `t as u8`; anything unknown is [`Tier::Anonymous`].
+    pub(crate) fn from_u8(v: u8) -> Tier {
+        match v {
+            1 => Tier::Basic,
+            2 => Tier::Full,
+            3 => Tier::OptIn,
+            _ => Tier::Anonymous,
+        }
+    }
 }
 
 impl fmt::Display for Tier {

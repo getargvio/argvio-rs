@@ -201,8 +201,14 @@ can reach the wire. `argvio-clap` does all of this for you.
    `default_tier` (`Anonymous` unless you changed it).
 3. With no provider, `default_tier` is used directly.
 
-The tier is cached for the life of the `Client`; consent is not expected to
+The tier never goes up for the life of the `Client`; consent is not expected to
 change mid-invocation of a short-lived CLI command.
+
+**Long-running commands** are the exception. A service run
+(`Client::start_service`) can last days, so at every heartbeat the client asks
+the provider again (an error, panic or timeout counts as `default_tier`). A
+lower tier applies at once to every record the client sends from then on; a
+higher one is ignored until the process restarts.
 
 ## `ConsentProvider`
 

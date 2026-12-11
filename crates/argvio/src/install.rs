@@ -34,8 +34,21 @@ pub(crate) fn resolve_install_id_path(setting: &InstallIdPath, cli_name: &str) -
 /// Reads the install ID at `path`, or creates and stores a fresh random one.
 /// Returns an empty string when it can be neither read nor written, in which
 /// case no install ID is sent.
+/// The environment variable that sets the install ID instead of the stored
+/// one: a UUID. Meant for long-running processes in containers, whose file
+/// system (and so the stored ID) is lost on every restart, which would count
+/// each restart as a new install. An invalid value is ignored, and so is the
+/// variable when install IDs are turned off.
+pub const INSTALL_ID_ENV_VAR: &str = "ARGVIO_INSTALL_ID";
+
 pub(crate) fn load_or_create_install_id(path: Option<&Path>) -> String {
     let Some(path) = path else { return String::new() };
+    if let Ok(v) = std::env::var(INSTALL_ID_ENV_VAR) {
+        let id = v.trim().to_ascii_lowercase();
+        if valid_install_id(&id) {
+            return id;
+        }
+    }
     if let Ok(existing) = fs::read_to_string(path) {
         let id = existing.trim();
         if valid_install_id(id) {

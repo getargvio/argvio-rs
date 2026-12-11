@@ -7,6 +7,7 @@ use opentelemetry_otlp::tonic_types::metadata::MetadataMap;
 use opentelemetry_otlp::{
     LogExporter, MetricExporter, SpanExporter, WithExportConfig, WithHttpConfig, WithTonicConfig,
 };
+use opentelemetry_sdk::metrics::Temporality;
 
 use crate::error::Error;
 
@@ -86,7 +87,12 @@ pub(crate) fn build_exporters(cfg: &ExporterConfig) -> Result<Exporters, Error> 
             .with_headers(http_headers(cfg))
             .build()
             .map_err(|e| exporter_err("trace", e))?;
+        // Deltas: the server sums data points and rejects cli.counter,
+        // cli.measure and cli.value sent cumulative, since a process that
+        // exports more than once (a long-running one exports every period)
+        // would otherwise be counted again at each export.
         let metric = MetricExporter::builder()
+            .with_temporality(Temporality::Delta)
             .with_http()
             .with_endpoint(http_endpoint(cfg, "/v1/metrics"))
             .with_timeout(cfg.timeout)
@@ -112,6 +118,7 @@ pub(crate) fn build_exporters(cfg: &ExporterConfig) -> Result<Exporters, Error> 
         .build()
         .map_err(|e| exporter_err("trace", e))?;
     let metric = MetricExporter::builder()
+        .with_temporality(Temporality::Delta)
         .with_tonic()
         .with_endpoint(endpoint.clone())
         .with_timeout(cfg.timeout)

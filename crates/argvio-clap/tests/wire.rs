@@ -184,3 +184,52 @@ fn a_disabled_client_changes_nothing_for_the_cli() {
     assert_eq!(t.run(&m, |_| Ok::<_, ()>(1)), Ok(1));
     assert!(t.try_get_matches_from(["mycli", "nope"]).is_err());
 }
+
+#[test]
+fn a_marked_service_is_reported_as_a_run_not_a_command() {
+    let c = Collector::start();
+    let dir = tempfile::tempdir().unwrap();
+    let client = c.client(Tier::Basic, dir.path());
+    let t = Telemetry::new(cli(), &client).service("status");
+    let m = t.try_get_matches_from(["mycli", "status"]).unwrap();
+    // The run's start is exported before the handler returns.
+    let out: Result<(), &str> = t.run(&m, |_| {
+        assert!(c.contains("cli.service.started"), "start flushed before the handler ends");
+        Err("bind failed")
+    });
+    assert!(out.is_err());
+    client.shutdown().unwrap();
+
+    assert!(c.contains("cli.service.stopped") && c.contains("error"));
+    assert!(c.contains("cli.error.raised"), "a failed service records the error");
+    assert!(!c.contains("cli.command.completed"), "no completed command for a service");
+    assert!(!c.contains("cli.command.status"), "no command span for a service");
+}
+
+#[test]
+fn a_panicking_service_stops_with_the_panic_reason() {
+    let c = Collector::start();
+    let dir = tempfile::tempdir().unwrap();
+    let client = c.client(Tier::Basic, dir.path());
+    let t = Telemetry::new(cli(), &client).service("deploy push").service_options(Default::default());
+    let m = t.try_get_matches_from(["mycli", "deploy", "push"]).unwrap();
+    let caught = catch_unwind(AssertUnwindSafe(|| {
+        let _: Result<(), ()> = t.run(&m, |_| panic!("boom"));
+    }));
+    assert!(caught.is_err());
+    assert!(c.contains("cli.service.stopped") && c.contains("panic"));
+    assert!(!c.contains("cli.command.completed"));
+}
+
+#[test]
+fn unmarked_commands_are_still_commands() {
+    let c = Collector::start();
+    let dir = tempfile::tempdir().unwrap();
+    let client = c.client(Tier::Basic, dir.path());
+    let t = Telemetry::new(cli(), &client).service("deploy.push");
+    let m = t.try_get_matches_from(["mycli", "status"]).unwrap();
+    let _: Result<(), ()> = t.run(&m, |_| Ok(()));
+    client.shutdown().unwrap();
+    assert!(c.contains("cli.command.completed"));
+    assert!(!c.contains("cli.service.started"));
+}

@@ -63,7 +63,9 @@ use std::ffi::OsString;
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::time::{Duration, Instant};
 
-use argvio::{nearest_command, Client, ClientBuilder, CommandCandidate, CommandResult, ErrorCategory};
+use argvio::{
+    nearest_command, Client, ClientBuilder, CommandCandidate, CommandResult, ErrorCategory, ServiceOptions, StopReason,
+};
 use clap::error::{ContextKind, ContextValue, ErrorKind};
 use clap::parser::ValueSource;
 use clap::{ArgMatches, Command};
@@ -97,6 +99,11 @@ impl From<ErrorCategory> for Classification {
 const PANIC_REASON: &str = "panic";
 /// The exit code a panicking Rust process reports, matching its default.
 const PANIC_EXIT_CODE: i32 = 101;
+/// `"serve"`, `"db watch"` and `"db.watch"` all name the same command.
+fn service_key(path: &str) -> String {
+    path.split(|c: char| c.is_whitespace() || c == '.').filter(|p| !p.is_empty()).collect::<Vec<_>>().join(".")
+}
+
 /// How long a panic waits for the flush before the panic continues.
 const PANIC_FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
 /// How long help, version and parse errors wait for the flush before exiting.
@@ -112,6 +119,8 @@ pub struct Telemetry {
     capture_help: bool,
     capture_unknown: bool,
     capture_runs: bool,
+    services: Vec<String>,
+    service_options: ServiceOptions,
 }
 
 impl Telemetry {
@@ -125,7 +134,39 @@ impl Telemetry {
             capture_help: true,
             capture_unknown: true,
             capture_runs: true,
+            services: Vec::new(),
+            service_options: ServiceOptions::default(),
         }
+    }
+
+    /// Marks a long-running subcommand (`serve`, a daemon, a watcher) by its
+    /// path below the root: `"serve"`, `"db watch"`. [`run`](Self::run)
+    /// reports it as a service run ([`Client::start_service`]) instead of a
+    /// command: the run starts before the handler and stops when it returns,
+    /// with [`StopReason::Shutdown`] for `Ok`, [`StopReason::Error`] for `Err`
+    /// (also recorded as an error) and [`StopReason::Panic`] for a panic. No
+    /// command span is recorded for it. Call it once per such command.
+    pub fn service(mut self, path: &str) -> Self {
+        let key = service_key(path);
+        if !key.is_empty() {
+            self.services.push(key);
+        }
+        self
+    }
+
+    /// The options every service run started by [`run`](Self::run) uses.
+    pub fn service_options(mut self, options: ServiceOptions) -> Self {
+        self.service_options = options;
+        self
+    }
+
+    /// Whether `path` (the root's name first) is a marked service.
+    fn is_service(&self, path: &str) -> bool {
+        if self.services.is_empty() {
+            return false;
+        }
+        let below_root: Vec<&str> = path.split_whitespace().skip(1).collect();
+        self.services.contains(&below_root.join("."))
     }
 
     /// The client telemetry is recorded through.
@@ -307,6 +348,9 @@ impl Telemetry {
         let (path, flags) = self.describe(matches);
         self.client.record_session_start();
         self.client.record_command_invocation(&path, &flags);
+        if self.is_service(&path) {
+            return self.run_service(&path, matches, handler, classify);
+        }
         let start = Instant::now();
         let started_at = std::time::SystemTime::now();
 
@@ -333,6 +377,42 @@ impl Telemetry {
             Err(e) => (1, Some(classify(e))),
         };
         self.record_outcome(&path, &flags, started_at, start.elapsed(), code, classification);
+        result
+    }
+
+    /// The service run of a marked command: started before `handler`, stopped
+    /// with the reason its outcome gives.
+    fn run_service<T, E>(
+        &self,
+        path: &str,
+        matches: &ArgMatches,
+        handler: impl FnOnce(&ArgMatches) -> Result<T, E>,
+        classify: impl FnOnce(&E) -> Classification,
+    ) -> Result<T, E> {
+        let service = self.client.start_service(path, self.service_options.clone());
+        let outcome = catch_unwind(AssertUnwindSafe(|| handler(matches)));
+        let result = match outcome {
+            Ok(r) => r,
+            Err(payload) => {
+                service.stop(StopReason::Panic, PANIC_EXIT_CODE);
+                if self.capture_panics {
+                    self.client.record_error_with_reason(path, ErrorCategory::Internal, PANIC_REASON);
+                    let _ = self.client.shutdown_with_timeout(PANIC_FLUSH_TIMEOUT);
+                }
+                resume_unwind(payload)
+            }
+        };
+        match &result {
+            Ok(_) => service.stop(StopReason::Shutdown, 0),
+            Err(e) => {
+                service.stop(StopReason::Error, 1);
+                let c = classify(e);
+                match c.reason {
+                    Some(reason) => self.client.record_error_with_reason(path, c.category, reason),
+                    None => self.client.record_error(path, c.category),
+                }
+            }
+        }
         result
     }
 

@@ -200,6 +200,43 @@ Aggregated in memory into a histogram (milliseconds) and sent as one data point
 per name and label when the client flushes. A zero duration, or an invalid name
 or label, is dropped. Same anonymous-tier warning as counters.
 
+## Long-running commands (service mode)
+
+A command that runs for hours or days (`serve`, a daemon, a watcher) is
+reported as a **service run** instead of a command. A command span sent at
+exit would show nothing while it runs, nothing if it is killed, and skew
+command latency.
+
+```rust
+let service = client.start_service("mycli serve", ServiceOptions::default());
+let result = server.run();
+service.stop(StopReason::for_result(&result), if result.is_ok() { 0 } else { 1 });
+```
+
+With `argvio-clap`, mark the command and `Telemetry::run` does it for you,
+including `StopReason::Panic` on a panic:
+
+```rust
+let telemetry = Telemetry::new(cli(), &client).service("serve");
+```
+
+| Event | When | Carries |
+|---|---|---|
+| `cli.service.started` | once | command, heartbeat interval, deployment kind (`kubernetes`, `container`, `systemd`, `launchd`, `unmanaged`; see `detect_deployment`, or `ServiceOptions::deployment`) |
+| `cli.service.heartbeat` | every interval (default 15 min, 1 min to 1 h), and on `Service::heartbeat` | uptime; at `Basic`+ current (Linux) and peak resident memory and CPU time |
+| `cli.service.stopped` | on `stop`, or when the `Service` is dropped (`panic` while unwinding, `other` otherwise) | uptime, stop reason, exit code; at `Basic`+ peak memory and CPU time |
+
+Each lifecycle event is flushed when sent. A process killed before `stop`
+stops sending heartbeats, and the server counts it as lost after three
+intervals. At each heartbeat the client asks its `ConsentProvider` again: a
+lower tier applies from then on, a higher one takes a restart.
+
+In containers, whose file system (and stored install ID) is lost on restart,
+set `ARGVIO_INSTALL_ID` to a UUID that stays the same for the deployment.
+
+Metrics are exported as deltas, so a process that exports every period never
+has the same count added twice.
+
 ## Pointing at a collector
 
 There is no hosted default endpoint: pass `.endpoint(..)` explicitly. If it's

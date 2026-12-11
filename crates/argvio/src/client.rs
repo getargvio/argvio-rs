@@ -2,7 +2,7 @@
 //! and every `record_*` method.
 
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::thread::JoinHandle;
@@ -21,6 +21,7 @@ use opentelemetry_sdk::trace::{
 };
 
 use crate::ci::detect_ci;
+use crate::consent::ConsentProvider;
 use crate::consent_env::is_do_not_track_requested;
 use crate::environment::read_session_environment;
 use crate::error::Error;
@@ -62,7 +63,12 @@ pub(crate) struct Instruments {
 /// the worker thread, so that dropping the last `Client` ends the worker.
 pub(crate) struct Core {
     disabled: bool,
-    pub(crate) tier: Tier,
+    /// The tier in force, a [`Tier`] as `u8`. It only ever moves down, when a
+    /// long-running process re-reads consent (see [`Client::start_service`]).
+    tier: AtomicU8,
+    pub(crate) consent: Option<Arc<dyn ConsentProvider>>,
+    pub(crate) default_tier: Tier,
+    pub(crate) export_timeout: Duration,
     pub(crate) cli_name: String,
     install_id_path: Option<std::path::PathBuf>,
     install_method: String,
@@ -126,7 +132,7 @@ impl std::fmt::Debug for Client {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Client")
             .field("disabled", &self.core.disabled)
-            .field("tier", &self.core.tier)
+            .field("tier", &self.core.tier())
             .finish_non_exhaustive()
     }
 }
@@ -135,7 +141,10 @@ impl Core {
     fn disabled(init_error: Option<Error>) -> Core {
         Core {
             disabled: true,
-            tier: Tier::Anonymous,
+            tier: AtomicU8::new(Tier::Anonymous as u8),
+            consent: None,
+            default_tier: Tier::Anonymous,
+            export_timeout: crate::options::DEFAULT_EXPORT_TIMEOUT,
             cli_name: String::new(),
             install_id_path: None,
             install_method: String::new(),
@@ -162,6 +171,26 @@ impl Core {
         }
     }
 
+    /// The tier in force.
+    pub(crate) fn tier(&self) -> Tier {
+        Tier::from_u8(self.tier.load(Ordering::Acquire))
+    }
+
+    /// Moves the tier in force down to `t`, never up: a consent change while
+    /// the process runs may withdraw permission, but granting more takes a
+    /// restart, so one process never sends more than it started with.
+    pub(crate) fn lower_tier(&self, t: Tier) {
+        self.tier.fetch_min(t as u8, Ordering::AcqRel);
+    }
+
+    /// Re-reads the consent provider, if there is one, and lowers the tier in
+    /// force when the user lowered theirs.
+    pub(crate) fn recheck_consent(&self) {
+        if let Some(provider) = &self.consent {
+            self.lower_tier(resolve_with(provider.clone(), self.default_tier));
+        }
+    }
+
     /// Reports whether this is a live, non-disabled, not-yet-shut-down client.
     pub(crate) fn enabled(&self) -> bool {
         !self.disabled && !self.shut_down.load(Ordering::Acquire)
@@ -173,7 +202,7 @@ impl Core {
         if !self.enabled() {
             return false;
         }
-        if !self.tier.allows(required) {
+        if !self.tier().allows(required) {
             self.counters.below_tier.fetch_add(1, Ordering::Relaxed);
             return false;
         }
@@ -181,7 +210,7 @@ impl Core {
     }
 
     pub(crate) fn tier_attr(&self) -> KeyValue {
-        KeyValue::new(RESOURCE_ATTR_TIER, self.tier.as_str())
+        KeyValue::new(RESOURCE_ATTR_TIER, self.tier().as_str())
     }
 
     /// Queues `job` for the background worker. Never blocks: if the queue is
@@ -229,7 +258,7 @@ impl Core {
     /// non-persistent identifier scoped to this process, not a user or device
     /// identifier. Empty below `Basic`.
     pub(crate) fn ensure_session_id(&self) -> String {
-        if !self.tier.allows(Tier::Basic) {
+        if !self.tier().allows(Tier::Basic) {
             return String::new();
         }
         self.session_id.get_or_init(new_session_id).clone()
@@ -249,7 +278,7 @@ impl Core {
         if !session_id.is_empty() {
             attrs.push(KeyValue::new(ATTR_SESSION_ID, session_id.to_string()));
         }
-        if self.tier.allows(Tier::Basic) {
+        if self.tier().allows(Tier::Basic) {
             let id = self.load_install_id();
             if !id.is_empty() {
                 attrs.push(KeyValue::new(ATTR_INSTALL_ID, id.to_string()));
@@ -265,7 +294,7 @@ impl Core {
     /// before that finishes go without it, which the server reports as lower
     /// coverage.
     pub(crate) fn metric_install_attrs(&self) -> Vec<KeyValue> {
-        if !self.tier.allows(Tier::Basic) {
+        if !self.tier().allows(Tier::Basic) {
             return Vec::new();
         }
         if let Some(id) = self.install_id.get() {
@@ -279,7 +308,7 @@ impl Core {
         Vec::new()
     }
 
-    fn emit_event_now(&self, name: &'static str, severity: Severity, ts: SystemTime, attrs: Vec<KeyValue>) {
+    pub(crate) fn emit_event_now(&self, name: &'static str, severity: Severity, ts: SystemTime, attrs: Vec<KeyValue>) {
         let Some(logger) = &self.logger else { return };
         let mut rec = logger.create_log_record();
         rec.set_timestamp(ts);
@@ -329,16 +358,22 @@ fn disabled_client(err: Option<Error>) -> Client {
 /// panic or a timeout.
 fn resolve_consent_tier(builder: &ClientBuilder) -> Tier {
     let Some(provider) = builder.consent.clone() else { return builder.default_tier };
+    resolve_with(provider, builder.default_tier)
+}
+
+/// Runs `provider` on its own thread, failing closed to `default` on an
+/// error, a panic or a timeout.
+fn resolve_with(provider: Arc<dyn ConsentProvider>, default: Tier) -> Tier {
     let (tx, rx) = mpsc::channel();
     let spawned = std::thread::Builder::new().name("argvio-consent".into()).spawn(move || {
         let _ = tx.send(guard(None, || provider.resolve()));
     });
     if spawned.is_err() {
-        return builder.default_tier;
+        return default;
     }
     match rx.recv_timeout(CONSENT_TIMEOUT) {
         Ok(Some(Ok(t))) => t,
-        _ => builder.default_tier,
+        _ => default,
     }
 }
 
@@ -474,7 +509,10 @@ fn build_checked(mut builder: ClientBuilder) -> Client {
 
     let core = Arc::new(Core {
         disabled: false,
-        tier,
+        tier: AtomicU8::new(tier as u8),
+        consent: builder.consent.clone(),
+        default_tier: builder.default_tier,
+        export_timeout: builder.export_timeout,
         cli_name: builder.cli_name,
         install_id_path,
         install_method: builder.install_method,
@@ -539,7 +577,7 @@ impl Client {
 
     /// The consent tier resolved for this session.
     pub fn tier(&self) -> Tier {
-        self.core.tier
+        self.core.tier()
     }
 
     /// Reports whether this client is a no-op: explicitly disabled,
@@ -712,7 +750,7 @@ impl Client {
                 return;
             }
             let session_id = core.ensure_session_id();
-            let basic = core.tier.allows(Tier::Basic);
+            let basic = core.tier().allows(Tier::Basic);
             let mut startup = -1;
             let mut vendor_attrs = Vec::new();
             if basic {
@@ -766,7 +804,7 @@ impl Client {
                 *cur = Some(Arc::from(name.as_str()));
             }
             let mut attrs = vec![KeyValue::new(ATTR_COMMAND_NAME, name)];
-            if core.tier.allows(Tier::Basic) && !flag_names.is_empty() {
+            if core.tier().allows(Tier::Basic) && !flag_names.is_empty() {
                 attrs.push(KeyValue::new(ATTR_FLAG_NAMES, string_array(flag_names)));
             }
             let session_id = core.ensure_session_id();
@@ -810,7 +848,7 @@ impl Client {
             ];
             let mut span_attrs = attrs.clone();
             span_attrs.push(KeyValue::new(ATTR_DURATION_MS, duration_ms_i64(duration)));
-            if core.tier.allows(Tier::Basic) {
+            if core.tier().allows(Tier::Basic) {
                 if !result.flag_names.is_empty() {
                     span_attrs.push(KeyValue::new(ATTR_FLAG_NAMES, string_array(&result.flag_names)));
                 }
@@ -987,7 +1025,7 @@ impl Client {
                 return;
             }
             let mut attrs = Vec::new();
-            if core.tier.allows(Tier::Basic) {
+            if core.tier().allows(Tier::Basic) {
                 if let Some(name) = suggestion.and_then(|s| self.known_command(s)) {
                     attrs.push(KeyValue::new(ATTR_SUGGESTION, name));
                 }
@@ -1035,7 +1073,7 @@ impl Client {
                 return;
             }
             let mut attrs = vec![KeyValue::new(ATTR_COMMAND_NAME, core.command_name(command_path))];
-            let basic = core.tier.allows(Tier::Basic);
+            let basic = core.tier().allows(Tier::Basic);
             if basic {
                 attrs.push(KeyValue::new(ATTR_ERROR_TYPE, category.as_str()));
                 if let Some(r) = reason.filter(|r| valid_identifier(r)) {
@@ -1069,7 +1107,7 @@ impl Client {
     /// }
     /// ```
     pub fn opt_in(&self) -> Option<OptInScope> {
-        (self.core.enabled() && self.core.tier == Tier::OptIn).then(|| OptInScope { client: self.clone() })
+        (self.core.enabled() && self.core.tier() == Tier::OptIn).then(|| OptInScope { client: self.clone() })
     }
 }
 
