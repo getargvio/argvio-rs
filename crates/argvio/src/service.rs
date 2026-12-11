@@ -10,6 +10,8 @@ use opentelemetry::logs::Severity;
 use opentelemetry::KeyValue;
 
 use crate::client::{Client, Core};
+use crate::metrics::{MetricOptions, Unit};
+use crate::taxonomy::valid_identifier;
 use crate::taxonomy::{ATTR_COMMAND_NAME, ATTR_CPU_TIME_MS, ATTR_EXIT_CODE, ATTR_PEAK_RSS_BYTES};
 use crate::tier::Tier;
 use crate::usage::process_usage;
@@ -31,6 +33,41 @@ pub const ATTR_SERVICE_STOP_REASON: &str = "cli.service.stop_reason";
 pub const ATTR_DEPLOYMENT_KIND: &str = "cli.deployment.kind";
 /// `Basic`+: the current resident set size, in bytes, on heartbeats.
 pub const ATTR_RSS_BYTES: &str = "cli.process.rss_bytes";
+
+/// The settings snapshot of a long-running command.
+pub const EVENT_SERVICE_CONFIG: &str = "cli.service.config";
+/// Starts each setting attribute: `cli.setting.storage`.
+pub const ATTR_SETTING_PREFIX: &str = "cli.setting.";
+/// How many settings one snapshot carries; the server keeps no more.
+pub const MAX_SETTINGS: usize = 32;
+
+/// `cli.setting.*` attributes: valid entries only, the first
+/// [`MAX_SETTINGS`] by key.
+fn setting_attrs<K: AsRef<str>, V: AsRef<str>>(settings: impl IntoIterator<Item = (K, V)>) -> Vec<KeyValue> {
+    let mut valid: Vec<(String, String)> = settings
+        .into_iter()
+        .filter(|(k, v)| valid_identifier(k.as_ref()) && valid_identifier(v.as_ref()))
+        .map(|(k, v)| (k.as_ref().to_string(), v.as_ref().to_string()))
+        .collect();
+    valid.sort();
+    valid.dedup_by(|a, b| a.0 == b.0);
+    valid.truncate(MAX_SETTINGS);
+    valid.into_iter().map(|(k, v)| KeyValue::new(format!("{ATTR_SETTING_PREFIX}{k}"), v)).collect()
+}
+
+/// A reading sampled at every heartbeat; see [`ServiceOptions::gauge`].
+#[derive(Clone)]
+struct Gauge {
+    name: String,
+    unit: Unit,
+    read: Arc<dyn Fn() -> f64 + Send + Sync>,
+}
+
+impl std::fmt::Debug for Gauge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Gauge").field("name", &self.name).field("unit", &self.unit).finish_non_exhaustive()
+    }
+}
 
 /// The default heartbeat interval.
 pub const DEFAULT_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15 * 60);
@@ -185,10 +222,23 @@ fn current_rss() -> i64 {
 }
 
 /// Options for [`Client::start_service`].
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct ServiceOptions {
     heartbeat_interval: Option<Duration>,
     deployment: Option<DeploymentKind>,
+    settings: Option<Vec<(String, String)>>,
+    gauges: Vec<Gauge>,
+}
+
+impl std::fmt::Debug for ServiceOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServiceOptions")
+            .field("heartbeat_interval", &self.heartbeat_interval)
+            .field("deployment", &self.deployment)
+            .field("settings", &self.settings)
+            .field("gauges", &self.gauges)
+            .finish()
+    }
 }
 
 impl ServiceOptions {
@@ -202,6 +252,29 @@ impl ServiceOptions {
     /// Reports `kind` instead of what [`detect_deployment`] finds.
     pub fn deployment(mut self, kind: DeploymentKind) -> Self {
         self.deployment = Some(kind);
+        self
+    }
+
+    /// Adds a setting to the configuration snapshot sent right after the
+    /// service starts. See [`Service::report_settings`] for the rules.
+    pub fn setting(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        self.settings.get_or_insert_with(Vec::new).push((key.into(), value.into()));
+        self
+    }
+
+    /// Samples `read` at every heartbeat and records the reading as a
+    /// `cli.value` data point named `name` (see [`Client::value`]), for a
+    /// quantity that changes over the service's life: open connections,
+    /// queue depth, items watched. `name` follows the `Client::value` rules:
+    /// a fixed identifier from code. A negative or non-finite reading is
+    /// skipped, and so is one whose `read` panics.
+    pub fn gauge(
+        mut self,
+        name: impl Into<String>,
+        unit: Unit,
+        read: impl Fn() -> f64 + Send + Sync + 'static,
+    ) -> Self {
+        self.gauges.push(Gauge { name: name.into(), unit, read: Arc::new(read) });
         self
     }
 }
@@ -233,6 +306,7 @@ pub struct Service {
     interval: Duration,
     stop_tx: Mutex<Option<Sender<()>>>,
     heartbeats: Mutex<Option<JoinHandle<()>>>,
+    gauges: Mutex<Arc<[Gauge]>>,
 }
 
 impl Client {
@@ -269,6 +343,7 @@ impl Client {
             interval,
             stop_tx: Mutex::new(None),
             heartbeats: Mutex::new(None),
+            gauges: Mutex::new(Arc::from(Vec::new())),
         };
         if !self.core.enabled() {
             return svc;
@@ -281,21 +356,28 @@ impl Client {
         let mut attrs = svc.base_attrs();
         attrs.push(KeyValue::new(ATTR_DEPLOYMENT_KIND, deployment.as_str()));
         svc.emit(EVENT_SERVICE_STARTED, attrs);
+        if let Some(settings) = &options.settings {
+            svc.emit_settings(settings.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+        }
         svc.flush();
+        let gauges: Arc<[Gauge]> = options.gauges.into();
 
         let (tx, rx) = mpsc::channel::<()>();
         let weak = Arc::downgrade(&self.core);
-        let (command, start) = (svc.command.clone(), svc.start);
+        let (command, start, thread_gauges) = (svc.command.clone(), svc.start, gauges.clone());
         let spawned = std::thread::Builder::new().name("argvio-heartbeat".into()).spawn(move || loop {
             match rx.recv_timeout(interval) {
                 Err(RecvTimeoutError::Timeout) => {
-                    if !heartbeat(&weak, &command, start, interval) {
+                    if !heartbeat(&weak, &command, start, interval, &thread_gauges) {
                         return;
                     }
                 }
                 _ => return,
             }
         });
+        if let Ok(mut g) = svc.gauges.lock() {
+            *g = gauges;
+        }
         if let Ok(handle) = spawned {
             if let (Ok(mut t), Ok(mut h)) = (svc.stop_tx.lock(), svc.heartbeats.lock()) {
                 *t = Some(tx);
@@ -307,12 +389,20 @@ impl Client {
 }
 
 /// Sends one heartbeat for a live client; false once the client is gone.
-fn heartbeat(weak: &Weak<Core>, command: &str, start: Instant, interval: Duration) -> bool {
+fn heartbeat(weak: &Weak<Core>, command: &str, start: Instant, interval: Duration, gauges: &[Gauge]) -> bool {
     let Some(core) = weak.upgrade() else { return false };
     if !core.enabled() {
         return false;
     }
     core.recheck_consent();
+    let client = Client { core };
+    for g in gauges {
+        let read = g.read.clone();
+        if let Ok(v) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| read())) {
+            client.value(&g.name, MetricOptions::new().unit(g.unit)).record(v, &[]);
+        }
+    }
+    let core = client.core;
     let mut attrs = vec![
         KeyValue::new(ATTR_COMMAND_NAME, command.to_string()),
         KeyValue::new(ATTR_SERVICE_HEARTBEAT_INTERVAL, millis(interval)),
@@ -373,6 +463,37 @@ impl Service {
         emit_with_identity(&self.client, event, attrs);
     }
 
+    fn emit_settings<'a>(&self, settings: impl IntoIterator<Item = (&'a str, &'a str)>) {
+        let mut attrs = vec![KeyValue::new(ATTR_COMMAND_NAME, self.command.clone())];
+        attrs.extend(setting_attrs(settings));
+        self.emit(EVENT_SERVICE_CONFIG, attrs);
+    }
+
+    /// Sends a snapshot of the service's settings as `cli.service.config`,
+    /// for example after a configuration reload (give the first one to
+    /// [`Client::start_service`] with [`ServiceOptions::setting`]). The
+    /// server keeps the latest snapshot of each run and reports how many runs
+    /// use each value. Does nothing once the run is stopped.
+    ///
+    /// # WARNING: keys and values are sent as-is, at every tier
+    ///
+    /// Each entry becomes the attribute `cli.setting.<key>`. Keys and values
+    /// must be fixed identifiers chosen in the product's code, matching
+    /// `^[a-z0-9][a-z0-9._-]*$` (64 bytes at most): a backend name
+    /// (`"postgres"`), `"on"`/`"off"`, a mode. Never a path, a host, a URL, a
+    /// port, a size the user typed or a secret, even reduced to that format.
+    /// An invalid entry is dropped (the rest is sent), and past
+    /// [`MAX_SETTINGS`] settings, in key order, the rest are dropped.
+    pub fn report_settings<K: AsRef<str>, V: AsRef<str>>(&self, settings: impl IntoIterator<Item = (K, V)>) {
+        if !self.is_running() {
+            return;
+        }
+        let owned: Vec<(String, String)> =
+            settings.into_iter().map(|(k, v)| (k.as_ref().to_string(), v.as_ref().to_string())).collect();
+        self.emit_settings(owned.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+        self.flush();
+    }
+
     pub(crate) fn flush(&self) {
         let _ = self.client.flush_with_timeout(self.client.core.export_timeout);
     }
@@ -398,7 +519,8 @@ impl Service {
     /// for the interval. Does nothing once the run is stopped.
     pub fn heartbeat(&self) {
         if self.is_running() {
-            heartbeat(&Arc::downgrade(&self.client.core), &self.command, self.start, self.interval);
+            let gauges = self.gauges.lock().map(|g| g.clone()).unwrap_or_else(|_| Arc::from(Vec::new()));
+            heartbeat(&Arc::downgrade(&self.client.core), &self.command, self.start, self.interval, &gauges);
         }
     }
 
