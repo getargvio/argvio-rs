@@ -46,6 +46,9 @@ jobs:
       - name: Test
         run: cargo test --workspace
 
+      - name: Test optional integrations
+        run: cargo test -p argvio-tower --features axum
+
   portability:
     name: Test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}

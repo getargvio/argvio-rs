@@ -3,8 +3,8 @@
 # release-plz opens (and keeps updating) a release PR that bumps versions and
 # writes each crate's CHANGELOG.md from conventional commits. Merging that PR
 # publishes the crates to crates.io, in dependency order (argvio, then
-# argvio-clap), and creates one git tag and GitHub release per crate
-# (`argvio-v0.2.0`, `argvio-clap-v0.2.0`).
+# argvio-clap and argvio-tower), and creates one git tag and GitHub release per
+# crate (`argvio-v0.2.0`, `argvio-clap-v0.2.0`, `argvio-tower-v0.2.0`).
 
 [workspace]
 # Only publish when the release PR is merged, never on an ordinary push to

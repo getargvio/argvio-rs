@@ -56,6 +56,7 @@ mod environment;
 mod error;
 mod install;
 mod metrics;
+mod operation;
 mod options;
 mod otlp;
 mod resource;
@@ -83,6 +84,10 @@ pub use environment::{
 pub use error::Error;
 pub use install::INSTALL_ID_ENV_VAR;
 pub use metrics::{CounterHandle, DurationHandle, MetricOptions, Unit, ValueHandle};
+pub use operation::{
+    is_valid_operation_name, OperationKind, Outcome, ATTR_OPERATION_KIND, ATTR_OPERATION_NAME, ATTR_OPERATION_OUTCOME,
+    MAX_OPERATION_NAMES, MAX_OPERATION_NAME_LENGTH, METRIC_OPERATION_DURATION, OPERATION_OTHER, OPERATION_UNMATCHED,
+};
 pub use options::{
     ClientBuilder, DEFAULT_AUTH_HEADER, DEFAULT_EXPORT_TIMEOUT, DEFAULT_QUEUE_SIZE, DEFAULT_SHUTDOWN_TIMEOUT,
 };

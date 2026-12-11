@@ -1,0 +1,31 @@
+[package]
+name = "argvio-tower"
+description = "tower layer for the argvio telemetry SDK: records the operations a long-running server handles (axum routes, tonic methods)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+readme = "../../README.md"
+keywords = ["telemetry", "tower", "axum", "tonic", "opentelemetry"]
+categories = ["web-programming::http-server", "development-tools"]
+
+[features]
+default = []
+# Name HTTP operations after axum's matched route (`MatchedPath`).
+axum = ["dep:axum"]
+
+[dependencies]
+argvio.workspace = true
+http = "1"
+tower-layer = "0.3"
+tower-service = "0.3"
+axum = { version = "0.8", default-features = false, features = ["matched-path"], optional = true }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+tower = { version = "0.5", features = ["util"] }
+axum = { version = "0.8", default-features = false, features = ["matched-path", "tokio"] }
+
+[lints]
+workspace = true
