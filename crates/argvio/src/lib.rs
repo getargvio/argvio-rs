@@ -60,10 +60,12 @@ mod operation;
 mod options;
 mod otlp;
 mod resource;
+mod run;
 mod safety;
 mod service;
 mod session_state;
 mod startup;
+mod step;
 mod suggest;
 mod taxonomy;
 mod tier;
@@ -104,6 +106,10 @@ pub use service::{
 };
 pub use session_state::{AuthState, MAX_CONFIG_CUSTOMIZED_COUNT};
 pub use startup::mark_process_start;
+pub use step::{
+    Step, StepStatus, ATTR_STEP_CLEAN_FINDINGS, ATTR_STEP_FAILED_RUNS, ATTR_STEP_FINDINGS, ATTR_STEP_NAME,
+    ATTR_STEP_REASON, ATTR_STEP_REQUESTS, ATTR_STEP_RUNS, ATTR_STEP_STATUS, MAX_STEPS, SPAN_STEP_PREFIX,
+};
 pub use suggest::{nearest_command, CommandCandidate};
 pub use taxonomy::*;
 pub use tier::{Tier, RESOURCE_ATTR_TIER};

@@ -10,8 +10,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 use opentelemetry::logs::{AnyValue, LogRecord, Logger, LoggerProvider, Severity};
 use opentelemetry::metrics::{Counter, Histogram, MeterProvider};
-use opentelemetry::trace::{Span, SpanBuilder, Status, Tracer, TracerProvider};
-use opentelemetry::{Array, KeyValue, StringValue, Value};
+use opentelemetry::trace::{Span, SpanBuilder, SpanContext, Status, Tracer, TracerProvider};
+use opentelemetry::{Array, Context, KeyValue, StringValue, Value};
 use opentelemetry_sdk::logs::{
     BatchConfigBuilder as LogBatchConfigBuilder, BatchLogProcessor, SdkLogger, SdkLoggerProvider,
 };
@@ -30,6 +30,7 @@ use crate::operation::{OperationNames, METRIC_OPERATION_DURATION};
 use crate::options::{ClientBuilder, OTEL_ENDPOINT_ENV_VAR};
 use crate::otlp::{build_exporters, ExporterConfig};
 use crate::resource::build_resource;
+use crate::run::{start_as, CommandRun, RunIdGenerator};
 use crate::safety::{guard, DroppedCounters, OnceFlag, Stats};
 use crate::session_state::{AuthFn, CountFn};
 use crate::startup::{binary_size, startup_ms};
@@ -79,7 +80,7 @@ pub(crate) struct Core {
     shutdown_timeout: Duration,
 
     providers: Option<Providers>,
-    tracer: Option<SdkTracer>,
+    pub(crate) tracer: Option<SdkTracer>,
     logger: Option<SdkLogger>,
     pub(crate) instruments: Option<Instruments>,
     /// Kept alive for as long as the gRPC exporters need it.
@@ -95,6 +96,8 @@ pub(crate) struct Core {
     session_id: OnceLock<String>,
     session_started: OnceFlag,
     pub(crate) current_command: RwLock<Option<Arc<str>>>,
+    /// The last command started, `None` before the first.
+    command_run: Mutex<Option<Arc<CommandRun>>>,
     activated: Mutex<HashSet<String>>,
     known_commands: RwLock<Option<HashSet<String>>>,
     pub(crate) operation_names: OperationNames,
@@ -167,6 +170,7 @@ impl Core {
             session_id: OnceLock::new(),
             session_started: OnceFlag::default(),
             current_command: RwLock::new(None),
+            command_run: Mutex::new(None),
             activated: Mutex::new(HashSet::new()),
             known_commands: RwLock::new(None),
             operation_names: OperationNames::default(),
@@ -236,6 +240,29 @@ impl Core {
 
     pub(crate) fn current_command(&self) -> Option<Arc<str>> {
         self.current_command.read().ok().and_then(|c| c.clone())
+    }
+
+    /// Starts a new command, whose steps and events follow.
+    fn begin_run(&self) -> Option<Arc<CommandRun>> {
+        let run = Arc::new(CommandRun::new());
+        *self.command_run.lock().ok()? = Some(run.clone());
+        Some(run)
+    }
+
+    /// The command being run, started here if none is. `None` only if the
+    /// lock is poisoned.
+    pub(crate) fn active_run(&self) -> Option<Arc<CommandRun>> {
+        let mut current = self.command_run.lock().ok()?;
+        match current.as_ref() {
+            Some(run) if !run.ended() => Some(run.clone()),
+            _ => Some(current.insert(Arc::new(CommandRun::new())).clone()),
+        }
+    }
+
+    /// The span of the last command started, for an event that belongs to it:
+    /// also one recorded right after it ended, as its error is.
+    fn run_span(&self) -> Option<SpanContext> {
+        self.command_run.lock().ok()?.as_ref().map(|run| run.span.clone())
     }
 
     /// The command name for a command path as a CLI framework reports it
@@ -313,12 +340,28 @@ impl Core {
     }
 
     pub(crate) fn emit_event_now(&self, name: &'static str, severity: Severity, ts: SystemTime, attrs: Vec<KeyValue>) {
+        self.emit_event_in(None, name, severity, ts, attrs);
+    }
+
+    /// [`emit_event_now`](Self::emit_event_now) for an event of the command
+    /// whose span is `span`.
+    fn emit_event_in(
+        &self,
+        span: Option<&SpanContext>,
+        name: &'static str,
+        severity: Severity,
+        ts: SystemTime,
+        attrs: Vec<KeyValue>,
+    ) {
         let Some(logger) = &self.logger else { return };
         let mut rec = logger.create_log_record();
         rec.set_timestamp(ts);
         rec.set_observed_timestamp(ts);
         rec.set_event_name(name);
         rec.set_severity_number(severity);
+        if let Some(span) = span {
+            rec.set_trace_context(span.trace_id(), span.span_id(), Some(span.trace_flags()));
+        }
         let tier = self.tier_attr();
         rec.add_attribute(tier.key, to_any_value(tier.value));
         for kv in attrs {
@@ -440,6 +483,7 @@ fn build_checked(mut builder: ClientBuilder) -> Client {
 
     let tracer_provider = SdkTracerProvider::builder()
         .with_resource(resource.clone())
+        .with_id_generator(RunIdGenerator::default())
         .with_span_processor(
             BatchSpanProcessor::builder(exporters.trace)
                 .with_batch_config(
@@ -542,6 +586,7 @@ fn build_checked(mut builder: ClientBuilder) -> Client {
         session_id: OnceLock::new(),
         session_started: OnceFlag::default(),
         current_command: RwLock::new(None),
+        command_run: Mutex::new(None),
         activated: Mutex::new(HashSet::new()),
         known_commands: RwLock::new(None),
         operation_names: OperationNames::default(),
@@ -611,7 +656,7 @@ impl Client {
 
     /// Runs `f` with panics contained and counted: no panic ever escapes into
     /// the host CLI.
-    fn run(&self, f: impl FnOnce()) {
+    pub(crate) fn run(&self, f: impl FnOnce()) {
         guard(Some(&self.core.counters), f);
     }
 
@@ -819,10 +864,11 @@ impl Client {
                 attrs.push(KeyValue::new(ATTR_FLAG_NAMES, string_array(flag_names)));
             }
             let session_id = core.ensure_session_id();
+            let span = core.begin_run().map(|run| run.span.clone());
             let ts = SystemTime::now();
             core.dispatch(move |core| {
                 attrs.extend(core.identity_attrs(&session_id));
-                core.emit_event_now(EVENT_COMMAND_INVOKED, Severity::Info, ts, attrs);
+                core.emit_event_in(span.as_ref(), EVENT_COMMAND_INVOKED, Severity::Info, ts, attrs);
             });
         });
     }
@@ -863,6 +909,11 @@ impl Client {
                 if !result.flag_names.is_empty() {
                     span_attrs.push(KeyValue::new(ATTR_FLAG_NAMES, string_array(&result.flag_names)));
                 }
+                let defaults = &result.default_flag_names;
+                if !defaults.is_empty() {
+                    let defaults = &defaults[..defaults.len().min(MAX_DEFAULT_FLAG_NAMES)];
+                    span_attrs.push(KeyValue::new(ATTR_FLAG_DEFAULTS, string_array(defaults)));
+                }
                 let (peak_rss, cpu_ms) = process_usage();
                 if peak_rss > 0 {
                     span_attrs.push(KeyValue::new(ATTR_PEAK_RSS_BYTES, peak_rss));
@@ -873,14 +924,15 @@ impl Client {
             }
             let session_id = core.ensure_session_id();
             let exit_code = result.exit_code;
+            let Some(run) = core.active_run() else { return };
+            run.end();
             let ts = SystemTime::now();
             core.dispatch(move |core| {
                 if let Some(tracer) = &core.tracer {
-                    let mut span = tracer.build(
-                        SpanBuilder::from_name(format!("{SPAN_COMMAND_PREFIX}{name}"))
-                            .with_start_time(start)
-                            .with_attributes(span_attrs),
-                    );
+                    let builder = SpanBuilder::from_name(format!("{SPAN_COMMAND_PREFIX}{name}"))
+                        .with_start_time(start)
+                        .with_attributes(span_attrs);
+                    let mut span = start_as(&run, || tracer.build_with_context(builder, &Context::new()));
                     if exit_code != 0 {
                         span.set_status(Status::error(""));
                     }
@@ -899,7 +951,7 @@ impl Client {
                     KeyValue::new(ATTR_DURATION_MS, duration_ms_i64(duration)),
                 ];
                 event.extend(core.identity_attrs(&session_id));
-                core.emit_event_now(EVENT_COMMAND_COMPLETED, Severity::Info, ts, event);
+                core.emit_event_in(Some(&run.span), EVENT_COMMAND_COMPLETED, Severity::Info, ts, event);
             });
         });
     }
@@ -964,10 +1016,11 @@ impl Client {
                 attrs.push(KeyValue::new(ATTR_COMMAND_NAME, cmd.to_string()));
             }
             let session_id = core.ensure_session_id();
+            let span = core.run_span();
             let ts = SystemTime::now();
             core.dispatch(move |core| {
                 attrs.extend(core.identity_attrs(&session_id));
-                core.emit_event_now(EVENT_FEATURE_ACTIVATED, Severity::Info, ts, attrs);
+                core.emit_event_in(span.as_ref(), EVENT_FEATURE_ACTIVATED, Severity::Info, ts, attrs);
             });
         });
     }
@@ -1094,6 +1147,7 @@ impl Client {
             let mut metric_attrs = vec![core.tier_attr()];
             metric_attrs.extend(attrs.iter().cloned());
             let session_id = core.ensure_session_id();
+            let span = core.run_span();
             let ts = SystemTime::now();
             core.dispatch(move |core| {
                 if let Some(i) = &core.instruments {
@@ -1101,7 +1155,7 @@ impl Client {
                 }
                 if basic {
                     attrs.extend(core.identity_attrs(&session_id));
-                    core.emit_event_now(EVENT_ERROR_RAISED, Severity::Error, ts, attrs);
+                    core.emit_event_in(span.as_ref(), EVENT_ERROR_RAISED, Severity::Error, ts, attrs);
                 }
             });
         });
@@ -1159,7 +1213,10 @@ impl OptInScope {
             if let Some(stack) = stack.filter(|s| !s.is_empty()) {
                 attrs.push(KeyValue::new(ATTR_ERROR_STACK, stack.to_string()));
             }
-            core.emit_event(EVENT_ERROR_RAISED, Severity::Error, attrs);
+            let (span, ts) = (core.run_span(), SystemTime::now());
+            core.dispatch(move |core| {
+                core.emit_event_in(span.as_ref(), EVENT_ERROR_RAISED, Severity::Error, ts, attrs);
+            });
         });
     }
 }
@@ -1172,6 +1229,10 @@ pub struct CommandResult {
     /// The names (never values) of the flags the user set. Only sent at
     /// [`Tier::Basic`] and above.
     pub flag_names: Vec<String>,
+    /// The names of the other flags the command accepts, which it ran with
+    /// the default of. Never their values, which may be computed on the user's
+    /// machine. Only sent at [`Tier::Basic`] and above, at most 256.
+    pub default_flag_names: Vec<String>,
     /// When the command began. `None` means `duration` before now.
     pub start: Option<SystemTime>,
     /// How long the command ran.

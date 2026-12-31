@@ -35,6 +35,7 @@ even from users who've never made a choice.
 | `record_session_start` | `cli.session.started` with no identifiers, no binary size, startup time, environment, config count or auth state (the install method, if you set one) |
 | `record_command_invocation` | `cli.command.invoked` with the command name; no flag names, no session ID |
 | `record_command` | the `cli.command.<name>` span, the `cli.command.invocations` and `cli.command.duration` metrics, and `cli.command.completed`, with name, exit code and duration; no flag names, no resource usage, no IDs |
+| `record_step` | a `cli.step.<name>` span: name, status, reason, counts and finding identifiers, all fixed in your code, sharing a random trace ID with the command's span and events |
 | `record_help_flag_usage` | `cli.help.viewed` with the command name |
 | `record_error` | the `cli.errors` metric by command; no category, no event |
 | `record_feature_activated` | nothing |
@@ -60,6 +61,9 @@ Adds, on top of Anonymous:
   `without_install_id`. It is read and written on the background worker, never
   on the caller's thread; vendor metrics carry it once it has loaded.
 - **Flag names**, never values, on `cli.command.invoked` and the command span.
+  The span also has the names of the flags left at their default
+  (`cli.flag.defaults`), without the default itself, which can be computed on
+  the user's machine.
 - **Error types** and **reasons**: `record_error` adds `cli.error.type` and emits
   `cli.error.raised`; `record_error_with_reason` adds `cli.error.reason`.
 - **Feature activations**: `record_feature_activated`, once per feature per

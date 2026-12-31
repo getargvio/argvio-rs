@@ -58,7 +58,6 @@
 //! registered command, by edit distance; it is never sent, logged or stored,
 //! and only that command's own name is reported.
 
-use std::collections::HashSet;
 use std::ffi::OsString;
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::time::{Duration, Instant};
@@ -347,7 +346,7 @@ impl Telemetry {
         }
         let (path, flags) = self.describe(matches);
         self.client.record_session_start();
-        self.client.record_command_invocation(&path, &flags);
+        self.client.record_command_invocation(&path, &flags.set);
         if self.is_service(&path) {
             return self.run_service(&path, matches, handler, classify);
         }
@@ -454,7 +453,7 @@ impl Telemetry {
     fn record_outcome(
         &self,
         path: &str,
-        flags: &[String],
+        flags: &Flags,
         start: std::time::SystemTime,
         duration: Duration,
         exit_code: i32,
@@ -462,7 +461,8 @@ impl Telemetry {
     ) {
         self.client.record_command(CommandResult {
             path: path.to_string(),
-            flag_names: flags.to_vec(),
+            flag_names: flags.set.clone(),
+            default_flag_names: flags.defaults.clone(),
             start: Some(start),
             duration,
             exit_code,
@@ -475,21 +475,21 @@ impl Telemetry {
         }
     }
 
-    /// The command path and the flag names set on the command line for the
-    /// command `matches` selected.
-    fn describe(&self, matches: &ArgMatches) -> (String, Vec<String>) {
+    /// The command path and the flags of the command `matches` selected.
+    fn describe(&self, matches: &ArgMatches) -> (String, Flags) {
         let mut tokens = Vec::new();
-        let mut flags: Vec<String> = Vec::new();
-        let mut seen = HashSet::new();
+        let mut flags = Flags::default();
         let (mut cmd, mut m) = (&self.root, matches);
         loop {
-            for arg in cmd.get_arguments() {
-                if arg.is_positional() || !is_set_on_command_line(m, arg.get_id().as_str()) {
-                    continue;
-                }
+            for arg in cmd.get_arguments().filter(|a| !a.is_positional()) {
                 let name = flag_name(arg);
-                if seen.insert(name.clone()) {
-                    flags.push(name);
+                let list = match value_source(m, arg.get_id().as_str()) {
+                    Some(ValueSource::CommandLine) => &mut flags.set,
+                    None | Some(ValueSource::DefaultValue) if !arg.is_hide_set() => &mut flags.defaults,
+                    _ => continue,
+                };
+                if !list.contains(&name) {
+                    list.push(name);
                 }
             }
             // Only descend into subcommands the CLI registered: with
@@ -500,6 +500,9 @@ impl Telemetry {
             cmd = sub;
             m = sub_matches;
         }
+        // A global flag shows up at every level, set at one of them only.
+        let Flags { set, defaults } = &mut flags;
+        defaults.retain(|name| !set.contains(name) && name != "help" && name != "version");
         (join_path(self.root.get_name(), &tokens), flags)
     }
 }
@@ -508,8 +511,19 @@ fn join_path(root_name: &str, tokens: &[String]) -> String {
     std::iter::once(root_name).chain(tokens.iter().map(String::as_str)).collect::<Vec<_>>().join(" ")
 }
 
-fn is_set_on_command_line(m: &ArgMatches, id: &str) -> bool {
-    m.try_contains_id(id).unwrap_or(false) && m.value_source(id) == Some(ValueSource::CommandLine)
+/// The names, never values, of the flags of one run. A flag filled from an
+/// environment variable is in neither list.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Flags {
+    /// The flags the user set on the command line.
+    set: Vec<String>,
+    /// The flags left at their default, hidden ones, `--help` and `--version`
+    /// aside.
+    defaults: Vec<String>,
+}
+
+fn value_source(m: &ArgMatches, id: &str) -> Option<ValueSource> {
+    m.try_contains_id(id).unwrap_or(false).then(|| m.value_source(id)).flatten()
 }
 
 /// A flag's name for telemetry: its long name without dashes, else its short
@@ -560,7 +574,7 @@ mod tests {
         Telemetry::new(cli(), &Client::disabled())
     }
 
-    fn describe(args: &[&str]) -> (String, Vec<String>) {
+    fn describe(args: &[&str]) -> (String, Flags) {
         let t = telemetry();
         let m = t.root.clone().try_get_matches_from(args.iter().copied()).unwrap();
         t.describe(&m)
@@ -581,14 +595,16 @@ mod tests {
     #[test]
     fn flag_names_only_never_values_or_positionals() {
         let (_, flags) = describe(&["mycli", "deploy", "--force", "--region", "eu-secret-1", "my-target"]);
-        assert_eq!(flags, vec!["force", "region"]);
+        assert_eq!(flags.set, vec!["force", "region"]);
+        assert_eq!(flags.defaults, vec!["verbose"]);
     }
 
     #[test]
     fn short_and_global_flags_are_named_once() {
         let (path, flags) = describe(&["mycli", "-v", "deploy", "push", "-t", "v1", "--verbose"]);
         assert_eq!(path, "mycli deploy push");
-        assert_eq!(flags, vec!["verbose", "t"]);
+        assert_eq!(flags.set, vec!["verbose", "t"]);
+        assert_eq!(flags.defaults, vec!["force", "region"]);
     }
 
     #[test]
@@ -598,7 +614,17 @@ mod tests {
         let t = Telemetry::new(cmd, &Client::disabled());
         let m = t.root.clone().try_get_matches_from(["c"]).unwrap();
         assert!(m.contains_id("region"));
-        assert!(t.describe(&m).1.is_empty());
+        assert_eq!(t.describe(&m).1, Flags::default(), "nor left at their default");
+    }
+
+    #[test]
+    fn default_flags_leave_out_hidden_ones() {
+        let cmd = Command::new("c")
+            .arg(Arg::new("rate").long("rate").default_value("/home/someone/x").num_args(1))
+            .arg(Arg::new("debug").long("debug").num_args(0).hide(true));
+        let t = Telemetry::new(cmd, &Client::disabled());
+        let m = t.root.clone().try_get_matches_from(["c"]).unwrap();
+        assert_eq!(t.describe(&m).1, Flags { set: vec![], defaults: vec!["rate".into()] });
     }
 
     #[test]
