@@ -99,6 +99,13 @@ type, so you can `match` on it. The `reason` is a `&'static str` precisely so it
 has to be a fixed identifier written in code; it must match
 `^[a-z0-9][a-z0-9._-]*$` or the SDK drops it.
 
+## Exit codes that aren't failures
+
+A non-zero exit code is a failure unless `outcome` says otherwise. It is called
+with the command path, the exit code and the error's `Classification` (none
+after `record_exit`), and a run it calls a `Success` records no error. See
+[Outcome of a command](../README.md#outcome-of-a-command).
+
 ## Turning parts off
 
 `without_help_capture`, `without_unknown_command_capture`, `without_panic_capture`
