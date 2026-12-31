@@ -99,8 +99,8 @@ shaped by the tier the current session resolved to:
 
 | Tier | Adds |
 |---|---|
-| `Anonymous` (default) | aggregate invocation, exit-code, latency and error counts only, no identifiers; vendor product counters, durations and values |
-| `Basic` | command path, flag names, session and install IDs, error types and reasons, feature activations, process resource usage, binary size and startup overhead, shell, terminal, stdout TTY and Rust toolchain version, config customization count and auth state, when you report them |
+| `Anonymous` (default) | aggregate invocation, exit-code, latency and error counts only, no identifiers; vendor product counters, durations and values; command steps (`record_step`) |
+| `Basic` | command path, names of the flags set and left at their default, session and install IDs, error types and reasons, feature activations, process resource usage, binary size and startup overhead, shell, terminal, stdout TTY and Rust toolchain version, config customization count and auth state, when you report them |
 | `Full` | reserved: nothing beyond `Basic` in this SDK |
 | `OptIn` | raw error messages and stack traces, via `Client::opt_in()` only |
 
@@ -289,6 +289,34 @@ Server::builder().layer(OperationLayer::grpc(client.clone())).add_service(svc);
 > distinct names in a process, new ones are recorded as `other`. Requests that
 > match no route are recorded as `unmatched`, calls whose future is dropped as
 > `canceled`.
+
+## Steps of a command
+
+A command that does several distinct things (the checks of a scan, the phases
+of a build) can report each one, so a trace of the run shows what it did, how
+long each part took and how it ended:
+
+```rust
+client.record_step(Step {
+    name: "jwt.alg_none".into(),
+    status: StepStatus::Ok, // or Skipped, Error with a reason
+    start: Some(started_at),
+    duration: start.elapsed(),
+    runs: 12, // one step over 12 items, reported once
+    findings: vec!["jwt-alg-none".into()],
+    clean_findings: vec!["jwt-weak-secret".into()],
+    ..Step::default()
+});
+```
+
+Each step is a `cli.step.<name>` span under the command's own span. Record
+steps before the command ends (`argvio-clap` records the command for you). At
+most 400 are sent per command, so report a step repeated over many items once,
+with `runs`.
+
+> **Steps are accepted at every tier**, anonymous included, like counters.
+> Names, reasons and findings must be identifiers fixed in your code, never
+> user input. Values that don't match `^[a-z0-9][a-z0-9._-]*$` are dropped.
 
 ## Pointing at a collector
 

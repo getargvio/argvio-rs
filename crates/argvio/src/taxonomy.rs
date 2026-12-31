@@ -15,6 +15,9 @@ pub const ATTR_EXIT_CODE: &str = "cli.command.exit_code";
 pub const ATTR_DURATION_MS: &str = "cli.command.duration_ms";
 /// Attribute (Basic+): the names, never values, of the flags the user set.
 pub const ATTR_FLAG_NAMES: &str = "cli.flag.names";
+/// Attribute (Basic+): the names, never values, of the flags left at their
+/// default. On the command span.
+pub const ATTR_FLAG_DEFAULTS: &str = "cli.flag.defaults";
 /// Attribute (Basic+): the per-process session ID.
 pub const ATTR_SESSION_ID: &str = "cli.session_id";
 /// Attribute (Basic+): the per-install ID.
@@ -114,6 +117,8 @@ pub const VALUE_BUCKETS: &[f64] =
 
 /// The server's `max_length` for `cli.command.name`.
 pub(crate) const MAX_COMMAND_NAME_LENGTH: usize = 128;
+/// The server's `max_items` for `cli.flag.defaults`.
+pub(crate) const MAX_DEFAULT_FLAG_NAMES: usize = 256;
 /// The server's `max_length` for `cli.activation.feature`.
 pub(crate) const MAX_FEATURE_LENGTH: usize = 64;
 /// The server's `max_length` for `cli.error.reason`, counter, measure and

@@ -65,6 +65,9 @@ unchanged, so `?` and your own exit handling work as before.
   environment variable or a default is not the user setting it, and positional
   arguments are values, not flags. Flag names are the long name (`force` for
   `--force`), else the short name, else the argument id.
+- Flags left at their default are reported apart, on the command span, without
+  hidden ones, `--help` and `--version`. A flag filled from an environment
+  variable is in neither list.
 - Subcommand names that come from `allow_external_subcommands` are what the user
   typed, so they are never reported: the command path stops at the last
   *registered* command.
