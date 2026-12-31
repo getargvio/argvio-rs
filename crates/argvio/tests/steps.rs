@@ -136,3 +136,31 @@ fn default_flags_are_sent_from_basic() {
         assert_eq!(attrs.get(ATTR_FLAG_DEFAULTS).map(String::as_str), want);
     }
 }
+
+#[test]
+fn a_declared_outcome_wins_over_the_exit_code() {
+    let c = Collector::start();
+    let client = client(&c, Tier::Anonymous);
+    for (name, exit_code, outcome) in [
+        ("found", 1, CommandOutcome::Success),
+        ("quiet", 0, CommandOutcome::Failure),
+        ("plain", 1, CommandOutcome::ByExitCode),
+    ] {
+        client.record_command(CommandResult { exit_code, outcome, ..command(&format!("mycli {name}")) });
+    }
+    client.shutdown().unwrap();
+    let (spans, logs) = (c.spans(), c.logs());
+    for (name, code, declared, failed) in
+        [("found", "1", Some("success"), false), ("quiet", "0", Some("failure"), true), ("plain", "1", None, true)]
+    {
+        let s = span(&spans, &format!("cli.command.{name}"));
+        let event = logs
+            .iter()
+            .find(|l| l.event_name == EVENT_COMMAND_COMPLETED && attr_map(&l.attributes)[ATTR_COMMAND_NAME] == name);
+        for attrs in [attr_map(&s.attributes), attr_map(&event.unwrap().attributes)] {
+            assert_eq!(attrs[ATTR_EXIT_CODE], code, "{name}: the exit code is reported as given");
+            assert_eq!(attrs.get(ATTR_OUTCOME).map(String::as_str), declared, "{name}");
+        }
+        assert_eq!(s.status.as_ref().is_some_and(|s| s.code == 2), failed, "{name}");
+    }
+}

@@ -11,6 +11,9 @@ pub const ATTR_COMMAND_NAME: &str = "cli.command.name";
 pub const ATTR_SUGGESTION: &str = "cli.command.suggestion";
 /// Attribute: the command's exit code.
 pub const ATTR_EXIT_CODE: &str = "cli.command.exit_code";
+/// Attribute: whether the command did its job, only when the CLI declares it;
+/// see [`CommandOutcome`].
+pub const ATTR_OUTCOME: &str = "cli.command.outcome";
 /// Attribute: the command's duration in milliseconds.
 pub const ATTR_DURATION_MS: &str = "cli.command.duration_ms";
 /// Attribute (Basic+): the names, never values, of the flags the user set.
@@ -197,6 +200,42 @@ impl ErrorCategory {
             ErrorCategory::Internal => "internal",
             ErrorCategory::Timeout => "timeout",
             ErrorCategory::Canceled => "canceled",
+        }
+    }
+}
+
+/// Whether a command did its job, for a CLI whose exit code doesn't say it: a
+/// scanner or a linter that exits 1 because it found something succeeded,
+/// while the same code after a network error is a failure.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum CommandOutcome {
+    /// Left to the exit code: any non-zero one is a failure.
+    #[default]
+    ByExitCode,
+    /// It did its job, whatever its exit code.
+    Success,
+    /// It did not, whatever its exit code.
+    Failure,
+}
+
+impl CommandOutcome {
+    /// Reports whether a command that ended with this outcome and `exit_code`
+    /// failed.
+    pub const fn failed(self, exit_code: i32) -> bool {
+        match self {
+            CommandOutcome::ByExitCode => exit_code != 0,
+            CommandOutcome::Success => false,
+            CommandOutcome::Failure => true,
+        }
+    }
+
+    /// The wire value sent as `cli.command.outcome`, `None` when the exit code
+    /// decides.
+    pub const fn as_str(self) -> Option<&'static str> {
+        match self {
+            CommandOutcome::ByExitCode => None,
+            CommandOutcome::Success => Some("success"),
+            CommandOutcome::Failure => Some("failure"),
         }
     }
 }

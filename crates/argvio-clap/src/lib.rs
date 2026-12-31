@@ -60,10 +60,12 @@
 
 use std::ffi::OsString;
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use argvio::{
-    nearest_command, Client, ClientBuilder, CommandCandidate, CommandResult, ErrorCategory, ServiceOptions, StopReason,
+    nearest_command, Client, ClientBuilder, CommandCandidate, CommandOutcome, CommandResult, ErrorCategory,
+    ServiceOptions, StopReason,
 };
 use clap::error::{ContextKind, ContextValue, ErrorKind};
 use clap::parser::ValueSource;
@@ -94,6 +96,29 @@ impl From<ErrorCategory> for Classification {
     }
 }
 
+/// How a command ended, for [`Telemetry::outcome`].
+#[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
+pub struct Exit<'a> {
+    /// The command path, such as `"mycli scan"`.
+    pub command_path: &'a str,
+    /// The exit code being recorded.
+    pub code: i32,
+    /// How the handler's error was classified, `None` when there was no error,
+    /// as with [`Telemetry::record_exit`].
+    pub error: Option<Classification>,
+}
+
+/// The vendor's decision on which runs failed.
+#[derive(Clone)]
+struct OutcomeFn(Arc<dyn Fn(Exit<'_>) -> CommandOutcome + Send + Sync>);
+
+impl std::fmt::Debug for OutcomeFn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("OutcomeFn")
+    }
+}
+
 /// The reason panics are recorded under.
 const PANIC_REASON: &str = "panic";
 /// The exit code a panicking Rust process reports, matching its default.
@@ -120,6 +145,7 @@ pub struct Telemetry {
     capture_runs: bool,
     services: Vec<String>,
     service_options: ServiceOptions,
+    outcome: Option<OutcomeFn>,
 }
 
 impl Telemetry {
@@ -135,6 +161,7 @@ impl Telemetry {
             capture_runs: true,
             services: Vec::new(),
             service_options: ServiceOptions::default(),
+            outcome: None,
         }
     }
 
@@ -157,6 +184,43 @@ impl Telemetry {
     pub fn service_options(mut self, options: ServiceOptions) -> Self {
         self.service_options = options;
         self
+    }
+
+    /// Supplies the function that decides whether a run failed, for a CLI
+    /// whose non-zero exit codes are not all failures. By default, and when
+    /// `decide` returns [`CommandOutcome::ByExitCode`], any non-zero exit code
+    /// is a failure.
+    ///
+    /// A run declared a success records no error, whatever its exit code,
+    /// which is still reported. For example, a scanner that calls
+    /// [`record_exit`](Self::record_exit) with 1 when it found something and
+    /// returns `Err` when it broke:
+    ///
+    /// ```
+    /// # let (cli, client) = (clap::Command::new("mycli"), argvio::Client::disabled());
+    /// use argvio::CommandOutcome;
+    ///
+    /// let telemetry = argvio_clap::Telemetry::new(cli, &client).outcome(|exit| {
+    ///     if exit.code == 1 && exit.error.is_none() {
+    ///         CommandOutcome::Success
+    ///     } else {
+    ///         CommandOutcome::ByExitCode
+    ///     }
+    /// });
+    /// ```
+    ///
+    /// `decide` is not called for a panic, always a failure, nor for a
+    /// [`service`](Self::service). If it panics itself, the exit code decides.
+    pub fn outcome(mut self, decide: impl Fn(Exit<'_>) -> CommandOutcome + Send + Sync + 'static) -> Self {
+        self.outcome = Some(OutcomeFn(Arc::new(decide)));
+        self
+    }
+
+    fn decide_outcome(&self, exit: Exit<'_>) -> CommandOutcome {
+        self.outcome
+            .as_ref()
+            .and_then(|OutcomeFn(decide)| catch_unwind(AssertUnwindSafe(|| decide(exit))).ok())
+            .unwrap_or_default()
     }
 
     /// Whether `path` (the root's name first) is a marked service.
@@ -365,6 +429,7 @@ impl Telemetry {
                         start.elapsed(),
                         PANIC_EXIT_CODE,
                         Some(Classification { category: ErrorCategory::Internal, reason: Some(PANIC_REASON) }),
+                        CommandOutcome::ByExitCode,
                     );
                     let _ = self.client.shutdown_with_timeout(PANIC_FLUSH_TIMEOUT);
                 }
@@ -375,7 +440,8 @@ impl Telemetry {
             Ok(_) => (0, None),
             Err(e) => (1, Some(classify(e))),
         };
-        self.record_outcome(&path, &flags, started_at, start.elapsed(), code, classification);
+        let outcome = self.decide_outcome(Exit { command_path: &path, code, error: classification });
+        self.record_outcome(&path, &flags, started_at, start.elapsed(), code, classification, outcome);
         result
     }
 
@@ -431,11 +497,11 @@ impl Telemetry {
     /// }
     /// ```
     ///
-    /// A non-zero code is also recorded as an error of unknown category; use
+    /// A non-zero code is also recorded as an error of unknown category, unless
+    /// [`outcome`](Self::outcome) says the command succeeded; use
     /// [`record_exit_error`](Self::record_exit_error) to classify it.
     pub fn record_exit(&self, matches: &ArgMatches, code: i32) {
-        let classification = (code != 0).then(Classification::default);
-        self.record_exit_inner(matches, code, classification);
+        self.record_exit_inner(matches, code, None);
     }
 
     /// [`record_exit`](Self::record_exit) for a command that ends the process
@@ -447,9 +513,12 @@ impl Telemetry {
 
     fn record_exit_inner(&self, matches: &ArgMatches, code: i32, classification: Option<Classification>) {
         let (path, flags) = self.describe(matches);
-        self.record_outcome(&path, &flags, std::time::SystemTime::now(), Duration::ZERO, code, classification);
+        let outcome = self.decide_outcome(Exit { command_path: &path, code, error: classification });
+        let error = classification.or_else(|| (code != 0).then(Classification::default));
+        self.record_outcome(&path, &flags, std::time::SystemTime::now(), Duration::ZERO, code, error, outcome);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn record_outcome(
         &self,
         path: &str,
@@ -458,6 +527,7 @@ impl Telemetry {
         duration: Duration,
         exit_code: i32,
         error: Option<Classification>,
+        outcome: CommandOutcome,
     ) {
         self.client.record_command(CommandResult {
             path: path.to_string(),
@@ -466,8 +536,9 @@ impl Telemetry {
             start: Some(start),
             duration,
             exit_code,
+            outcome,
         });
-        if let Some(c) = error {
+        if let Some(c) = error.filter(|_| outcome != CommandOutcome::Success) {
             match c.reason {
                 Some(reason) => self.client.record_error_with_reason(path, c.category, reason),
                 None => self.client.record_error(path, c.category),

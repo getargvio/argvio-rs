@@ -9,7 +9,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-use argvio::{Client, StaticProvider, Tier};
+use argvio::{Client, CommandOutcome, StaticProvider, Tier};
 use argvio_clap::{Classification, Telemetry};
 use clap::{Arg, Command};
 
@@ -232,4 +232,38 @@ fn unmarked_commands_are_still_commands() {
     client.shutdown().unwrap();
     assert!(c.contains("cli.command.completed"));
     assert!(!c.contains("cli.service.started"));
+}
+
+/// A scanner exits 1 both when it found something and when it broke: the CLI
+/// tells the two apart.
+#[test]
+fn the_cli_decides_which_runs_failed() {
+    let scanner = |exit: argvio_clap::Exit<'_>| {
+        if exit.command_path == "mycli status" && exit.code == 1 && exit.error.is_none() {
+            CommandOutcome::Success
+        } else {
+            CommandOutcome::ByExitCode
+        }
+    };
+    let run = |decide: Option<fn(argvio_clap::Exit<'_>) -> CommandOutcome>, broke: bool| {
+        let c = Collector::start();
+        let dir = tempfile::tempdir().unwrap();
+        let client = c.client(Tier::Basic, dir.path());
+        let mut t = Telemetry::new(cli(), &client);
+        if let Some(decide) = decide {
+            t = t.outcome(decide);
+        }
+        let m = t.try_get_matches_from(["mycli", "status"]).unwrap();
+        if broke {
+            assert!(t.run(&m, |_| Err::<(), _>("boom")).is_err());
+        } else {
+            t.record_exit(&m, 1);
+        }
+        client.shutdown().unwrap();
+        (c.contains("cli.command.outcome"), c.contains("cli.error.raised"))
+    };
+    assert_eq!(run(None, false), (false, true), "by default any non-zero code fails");
+    assert_eq!(run(Some(scanner), false), (true, false), "found something");
+    assert_eq!(run(Some(scanner), true), (false, true), "broke with the same code");
+    assert_eq!(run(Some(|_| panic!("bug")), false), (false, true), "a panicking function decides nothing");
 }

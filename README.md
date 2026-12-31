@@ -290,6 +290,25 @@ Server::builder().layer(OperationLayer::grpc(client.clone())).add_service(svc);
 > match no route are recorded as `unmatched`, calls whose future is dropped as
 > `canceled`.
 
+## Outcome of a command
+
+A non-zero exit code counts as a failure by default. A scanner or a linter
+also exits non-zero to say it found something, often with the same code as
+when it breaks, so each CLI can decide:
+
+```rust
+let telemetry = Telemetry::new(cli, &client).outcome(|exit| {
+    if exit.code == 1 && exit.error.is_none() { // found something; a failure has an error
+        CommandOutcome::Success
+    } else {
+        CommandOutcome::ByExitCode
+    }
+});
+```
+
+A run declared a success records no error and doesn't count in the error rate.
+Its exit code is still reported. Without clap, set `CommandResult::outcome`.
+
 ## Steps of a command
 
 A command that does several distinct things (the checks of a scan, the phases

@@ -34,7 +34,7 @@ even from users who've never made a choice.
 |---|---|
 | `record_session_start` | `cli.session.started` with no identifiers, no binary size, startup time, environment, config count or auth state (the install method, if you set one) |
 | `record_command_invocation` | `cli.command.invoked` with the command name; no flag names, no session ID |
-| `record_command` | the `cli.command.<name>` span, the `cli.command.invocations` and `cli.command.duration` metrics, and `cli.command.completed`, with name, exit code and duration; no flag names, no resource usage, no IDs |
+| `record_command` | the `cli.command.<name>` span, the `cli.command.invocations` and `cli.command.duration` metrics, and `cli.command.completed`, with name, exit code, duration and, when declared, the outcome (`success` or `failure`); no flag names, no resource usage, no IDs |
 | `record_step` | a `cli.step.<name>` span: name, status, reason, counts and finding identifiers, all fixed in your code, sharing a random trace ID with the command's span and events |
 | `record_help_flag_usage` | `cli.help.viewed` with the command name |
 | `record_error` | the `cli.errors` metric by command; no category, no event |

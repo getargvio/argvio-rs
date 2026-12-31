@@ -903,7 +903,11 @@ impl Client {
                 KeyValue::new(ATTR_COMMAND_NAME, name.clone()),
                 KeyValue::new(ATTR_EXIT_CODE, i64::from(result.exit_code)),
             ];
+            let outcome = result.outcome;
+            // Not on the metrics.
+            let outcome_attr = outcome.as_str().map(|o| KeyValue::new(ATTR_OUTCOME, o));
             let mut span_attrs = attrs.clone();
+            span_attrs.extend(outcome_attr.clone());
             span_attrs.push(KeyValue::new(ATTR_DURATION_MS, duration_ms_i64(duration)));
             if core.tier().allows(Tier::Basic) {
                 if !result.flag_names.is_empty() {
@@ -933,7 +937,7 @@ impl Client {
                         .with_start_time(start)
                         .with_attributes(span_attrs);
                     let mut span = start_as(&run, || tracer.build_with_context(builder, &Context::new()));
-                    if exit_code != 0 {
+                    if outcome.failed(exit_code) {
                         span.set_status(Status::error(""));
                     }
                     span.end_with_timestamp(start + duration);
@@ -950,6 +954,7 @@ impl Client {
                     KeyValue::new(ATTR_EXIT_CODE, i64::from(exit_code)),
                     KeyValue::new(ATTR_DURATION_MS, duration_ms_i64(duration)),
                 ];
+                event.extend(outcome_attr);
                 event.extend(core.identity_attrs(&session_id));
                 core.emit_event_in(Some(&run.span), EVENT_COMMAND_COMPLETED, Severity::Info, ts, event);
             });
@@ -1237,8 +1242,10 @@ pub struct CommandResult {
     pub start: Option<SystemTime>,
     /// How long the command ran.
     pub duration: Duration,
-    /// The command's exit code; non-zero counts as an error.
+    /// The command's exit code. It is always reported as given.
     pub exit_code: i32,
+    /// Whether the command failed, when `exit_code` doesn't say it.
+    pub outcome: CommandOutcome,
 }
 
 fn duration_ms_i64(d: Duration) -> i64 {
