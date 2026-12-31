@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0](https://github.com/getargvio/argvio-rs/compare/argvio-v0.1.1...argvio-v0.2.0) - 2026-12-31
+
+### Added
+
+- record the steps of a command and its default flags
+
 ## [0.1.1](https://github.com/getargvio/argvio-rs/compare/argvio-v0.1.0...argvio-v0.1.1) - 2026-12-11
 
 ### Added
