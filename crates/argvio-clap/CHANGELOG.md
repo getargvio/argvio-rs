@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0](https://github.com/getargvio/argvio-rs/compare/argvio-clap-v0.2.0...argvio-clap-v0.3.0) - 2026-12-31
+
+### Added
+
+- let each CLI decide which runs failed
+
+### Other
+
+- Merge pull request #11 from getargvio/release-plz-2026-12-31T13-43-10Z
+
 ## [0.2.0](https://github.com/getargvio/argvio-rs/compare/argvio-clap-v0.1.1...argvio-clap-v0.2.0) - 2026-12-31
 
 ### Added
