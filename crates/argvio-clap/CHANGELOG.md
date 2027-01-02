@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.1](https://github.com/getargvio/argvio-rs/compare/argvio-clap-v0.3.0...argvio-clap-v0.3.1) - 2027-01-02
+
+### Added
+
+- record verdicts, real exit codes and delegated commands once
+
 ## [0.3.0](https://github.com/getargvio/argvio-rs/compare/argvio-clap-v0.2.0...argvio-clap-v0.3.0) - 2026-12-31
 
 ### Added
