@@ -106,6 +106,27 @@ with the command path, the exit code and the error's `Classification` (none
 after `record_exit`), and a run it calls a `Success` records no error. See
 [Outcome of a command](../README.md#outcome-of-a-command).
 
+For the common cases, no function is needed:
+
+| To say | Use |
+|---|---|
+| `record_exit` with this code is a result, such as findings | `.verdict("scan", &[1])`, `""` for the root command |
+| this `Err` is a result | classify it as `Classification::VERDICT` |
+| this `Err` makes the CLI exit with another code than 1 | `.exit_code(\|path, error\| …)` |
+
+## Steps gathered over a whole command
+
+`.command_end(|path| …)` runs right before a command is recorded, however it
+ends (return, `record_exit`, `record_exit_error` or panic), so steps that are
+only complete then can be recorded from it. It is not called for a service.
+
+## Recorded once
+
+`record_exit` followed by a normal return records the command once, and a
+handler that runs another command through `telemetry.run` records one run, as
+the command it ran, with the caller's error. Both work on the thread `run` was
+called on.
+
 ## Turning parts off
 
 `without_help_capture`, `without_unknown_command_capture`, `without_panic_capture`
