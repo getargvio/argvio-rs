@@ -58,6 +58,7 @@
 //! registered command, by edit distance; it is never sent, logged or stored,
 //! and only that command's own name is reported.
 
+use std::cell::RefCell;
 use std::ffi::OsString;
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::sync::Arc;
@@ -90,6 +91,26 @@ pub struct Classification {
     pub reason: Option<&'static str>,
 }
 
+impl Classification {
+    /// Classifies an error that states a result rather than a failure, for a
+    /// handler that returns `Err` to exit non-zero: such a run succeeded, and
+    /// records no error.
+    ///
+    /// ```
+    /// # use argvio::ErrorCategory;
+    /// # use argvio_clap::Classification;
+    /// # enum MyError { Mismatch, Other }
+    /// # let classify =
+    /// |err: &MyError| match err {
+    ///     MyError::Mismatch => Classification::VERDICT,
+    ///     MyError::Other => ErrorCategory::Internal.into(),
+    /// }
+    /// # ;
+    /// ```
+    pub const VERDICT: Classification =
+        Classification { category: ErrorCategory::Unknown, reason: Some("argvio.verdict") };
+}
+
 impl From<ErrorCategory> for Classification {
     fn from(category: ErrorCategory) -> Self {
         Classification { category, reason: None }
@@ -109,13 +130,69 @@ pub struct Exit<'a> {
     pub error: Option<Classification>,
 }
 
-/// The vendor's decision on which runs failed.
-#[derive(Clone)]
-struct OutcomeFn(Arc<dyn Fn(Exit<'_>) -> CommandOutcome + Send + Sync>);
+/// A function the vendor supplied.
+struct Callback<F: ?Sized>(Arc<F>);
 
-impl std::fmt::Debug for OutcomeFn {
+impl<F: ?Sized> Clone for Callback<F> {
+    fn clone(&self) -> Self {
+        Callback(self.0.clone())
+    }
+}
+
+impl<F: ?Sized> std::fmt::Debug for Callback<F> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("OutcomeFn")
+        f.write_str("Callback")
+    }
+}
+
+type OutcomeFn = Callback<dyn Fn(Exit<'_>) -> CommandOutcome + Send + Sync>;
+type ExitCodeFn = Callback<dyn Fn(&str, Classification) -> i32 + Send + Sync>;
+type CommandEndFn = Callback<dyn Fn(&str) + Send + Sync>;
+
+/// A [`run`](Telemetry::run) under way on this thread, shared with the ones its
+/// handler makes, so that it is recorded once.
+struct Execution {
+    /// [`Telemetry::id`] of the one running it.
+    telemetry: Arc<()>,
+    /// The command its handler ran last through `run`, recorded in its place.
+    delegated: Option<(String, Flags)>,
+    /// How the innermost failing one of those classified its error.
+    classification: Option<Classification>,
+    /// It was recorded already, by [`Telemetry::record_exit`].
+    recorded: bool,
+}
+
+thread_local! {
+    static EXECUTIONS: RefCell<Vec<Execution>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Calls `f` with the run of `telemetry` under way on this thread, if any.
+fn with_execution<T>(telemetry: &Arc<()>, f: impl FnOnce(&mut Execution) -> T) -> Option<T> {
+    EXECUTIONS.with_borrow_mut(|all| all.iter_mut().rev().find(|e| Arc::ptr_eq(&e.telemetry, telemetry)).map(f))
+}
+
+/// Keeps an [`Execution`] on the thread's stack while its handler runs.
+struct Running;
+
+impl Running {
+    fn enter(telemetry: &Arc<()>) -> Running {
+        let execution =
+            Execution { telemetry: telemetry.clone(), delegated: None, classification: None, recorded: false };
+        EXECUTIONS.with_borrow_mut(|all| all.push(execution));
+        Running
+    }
+
+    fn leave(self) -> Option<Execution> {
+        let execution = EXECUTIONS.with_borrow_mut(Vec::pop);
+        std::mem::forget(self);
+        execution
+    }
+}
+
+impl Drop for Running {
+    // A panic that isn't captured still leaves the stack as it was.
+    fn drop(&mut self) {
+        EXECUTIONS.with_borrow_mut(Vec::pop);
     }
 }
 
@@ -146,6 +223,11 @@ pub struct Telemetry {
     services: Vec<String>,
     service_options: ServiceOptions,
     outcome: Option<OutcomeFn>,
+    verdicts: Vec<(String, Vec<i32>)>,
+    exit_code: Option<ExitCodeFn>,
+    command_end: Vec<CommandEndFn>,
+    /// Shared by the clones of one `Telemetry`.
+    id: Arc<()>,
 }
 
 impl Telemetry {
@@ -162,6 +244,10 @@ impl Telemetry {
             services: Vec::new(),
             service_options: ServiceOptions::default(),
             outcome: None,
+            verdicts: Vec::new(),
+            exit_code: None,
+            command_end: Vec::new(),
+            id: Arc::new(()),
         }
     }
 
@@ -188,8 +274,9 @@ impl Telemetry {
 
     /// Supplies the function that decides whether a run failed, for a CLI
     /// whose non-zero exit codes are not all failures. By default, and when
-    /// `decide` returns [`CommandOutcome::ByExitCode`], any non-zero exit code
-    /// is a failure.
+    /// `decide` returns [`CommandOutcome::ByExitCode`],
+    /// [`verdict`](Self::verdict) and [`Classification::VERDICT`] decide, then
+    /// any non-zero exit code is a failure.
     ///
     /// A run declared a success records no error, whatever its exit code,
     /// which is still reported. For example, a scanner that calls
@@ -210,26 +297,94 @@ impl Telemetry {
     /// ```
     ///
     /// `decide` is not called for a panic, always a failure, nor for a
-    /// [`service`](Self::service). If it panics itself, the exit code decides.
+    /// [`service`](Self::service). If it panics itself, it declares nothing.
     pub fn outcome(mut self, decide: impl Fn(Exit<'_>) -> CommandOutcome + Send + Sync + 'static) -> Self {
-        self.outcome = Some(OutcomeFn(Arc::new(decide)));
+        self.outcome = Some(Callback(Arc::new(decide)));
         self
     }
 
-    fn decide_outcome(&self, exit: Exit<'_>) -> CommandOutcome {
-        self.outcome
+    /// Says that the command at `path` (below the root, like
+    /// [`service`](Self::service), `""` for the root itself) ending with one of
+    /// `codes` states a result, such as findings or a failed assertion, rather
+    /// than a failure: a scanner or a linter also exits non-zero when it works.
+    /// It applies to a run recorded with no error, as
+    /// [`record_exit`](Self::record_exit) does; for a handler that returns
+    /// `Err`, classify it as [`Classification::VERDICT`]. It is the shorthand
+    /// of [`outcome`](Self::outcome) for one command.
+    pub fn verdict(mut self, path: &str, codes: &[i32]) -> Self {
+        let key = service_key(path);
+        self.verdicts.retain(|(k, _)| *k != key);
+        self.verdicts.push((key, codes.to_vec()));
+        self
+    }
+
+    /// Supplies the exit code of an `Err` returned by a handler, for a CLI that
+    /// does not exit with 1 for all of them, from the command path and how the
+    /// error was classified. It only says what is recorded: your code still
+    /// exits by itself. Without it, and when `code` returns 0, the recorded
+    /// code is 1.
+    ///
+    /// ```
+    /// # let (cli, client) = (clap::Command::new("mycli"), argvio::Client::disabled());
+    /// use argvio::ErrorCategory;
+    ///
+    /// let telemetry = argvio_clap::Telemetry::new(cli, &client)
+    ///     .exit_code(|_path, error| if error.category == ErrorCategory::Network { 2 } else { 1 });
+    /// ```
+    pub fn exit_code(mut self, code: impl Fn(&str, Classification) -> i32 + Send + Sync + 'static) -> Self {
+        self.exit_code = Some(Callback(Arc::new(code)));
+        self
+    }
+
+    /// Adds a function called with the command path right before a command is
+    /// recorded, however it ends (return, [`record_exit`](Self::record_exit),
+    /// [`record_exit_error`](Self::record_exit_error) or panic), for what can
+    /// only be recorded once it is over, such as steps gathered over several
+    /// passes. It is not called for a [`service`](Self::service).
+    pub fn command_end(mut self, end: impl Fn(&str) + Send + Sync + 'static) -> Self {
+        self.command_end.push(Callback(Arc::new(end)));
+        self
+    }
+
+    /// The outcome of a run: [`outcome`](Self::outcome) first, then the
+    /// verdicts.
+    fn outcome_of(&self, exit: Exit<'_>) -> CommandOutcome {
+        let decided = self
+            .outcome
             .as_ref()
-            .and_then(|OutcomeFn(decide)| catch_unwind(AssertUnwindSafe(|| decide(exit))).ok())
-            .unwrap_or_default()
+            .and_then(|Callback(decide)| catch_unwind(AssertUnwindSafe(|| decide(exit))).ok())
+            .unwrap_or_default();
+        if decided != CommandOutcome::ByExitCode {
+            return decided;
+        }
+        let verdict = match exit.error {
+            Some(error) => error == Classification::VERDICT,
+            None => self.is_verdict_code(exit.command_path, exit.code),
+        };
+        if verdict {
+            CommandOutcome::Success
+        } else {
+            CommandOutcome::ByExitCode
+        }
+    }
+
+    fn is_verdict_code(&self, path: &str, code: i32) -> bool {
+        let key = below_root(path);
+        self.verdicts.iter().any(|(k, codes)| *k == key && codes.contains(&code))
+    }
+
+    /// The exit code of a run whose handler returned an error.
+    fn exit_code_of(&self, path: &str, error: Classification) -> i32 {
+        self.exit_code
+            .as_ref()
+            .and_then(|Callback(code)| catch_unwind(AssertUnwindSafe(|| code(path, error))).ok())
+            .filter(|&code| code != 0)
+            .unwrap_or(1)
     }
 
     /// Whether `path` (the root's name first) is a marked service.
     fn is_service(&self, path: &str) -> bool {
-        if self.services.is_empty() {
-            return false;
-        }
-        let below_root: Vec<&str> = path.split_whitespace().skip(1).collect();
-        self.services.contains(&below_root.join("."))
+        !self.services.is_empty() && self.services.contains(&below_root(path))
     }
 
     /// The client telemetry is recorded through.
@@ -391,6 +546,9 @@ impl Telemetry {
     /// [`run_classified`](Self::run_classified)). The handler's result is
     /// returned unchanged. A panic is recorded as an internal error with exit
     /// code 101, the client flushed, and the panic continues.
+    ///
+    /// A handler that runs another command through `run`, on the same thread,
+    /// records one run, as the command it ran.
     pub fn run<T, E>(&self, matches: &ArgMatches, handler: impl FnOnce(&ArgMatches) -> Result<T, E>) -> Result<T, E> {
         self.run_classified(matches, handler, |_| Classification::default())
     }
@@ -409,39 +567,84 @@ impl Telemetry {
             return handler(matches);
         }
         let (path, flags) = self.describe(matches);
+        let service = self.is_service(&path);
+        if !service {
+            let nested = with_execution(&self.id, |e| e.delegated = Some((path.clone(), flags.clone())));
+            if nested.is_some() {
+                return self.run_nested(matches, handler, classify);
+            }
+        }
         self.client.record_session_start();
         self.client.record_command_invocation(&path, &flags.set);
-        if self.is_service(&path) {
+        if service {
             return self.run_service(&path, matches, handler, classify);
         }
         let start = Instant::now();
         let started_at = std::time::SystemTime::now();
 
+        let running = Running::enter(&self.id);
         let outcome = catch_unwind(AssertUnwindSafe(|| handler(matches)));
+        let execution = running.leave();
+        let recorded = execution.as_ref().is_some_and(|e| e.recorded);
+        let inner = execution.as_ref().and_then(|e| e.classification);
+        let (path, flags) = execution.and_then(|e| e.delegated).unwrap_or((path, flags));
         let result = match outcome {
             Ok(r) => r,
             Err(payload) => {
                 if self.capture_panics {
-                    self.record_outcome(
-                        &path,
-                        &flags,
-                        started_at,
-                        start.elapsed(),
-                        PANIC_EXIT_CODE,
-                        Some(Classification { category: ErrorCategory::Internal, reason: Some(PANIC_REASON) }),
-                        CommandOutcome::ByExitCode,
-                    );
+                    if !recorded {
+                        self.record_outcome(
+                            &path,
+                            &flags,
+                            started_at,
+                            start.elapsed(),
+                            PANIC_EXIT_CODE,
+                            Some(Classification { category: ErrorCategory::Internal, reason: Some(PANIC_REASON) }),
+                            CommandOutcome::ByExitCode,
+                        );
+                    }
                     let _ = self.client.shutdown_with_timeout(PANIC_FLUSH_TIMEOUT);
                 }
                 resume_unwind(payload)
             }
         };
+        if recorded {
+            return result;
+        }
         let (code, classification) = match &result {
             Ok(_) => (0, None),
-            Err(e) => (1, Some(classify(e))),
+            Err(e) => {
+                // A command run by this one knows its own errors better than
+                // a caller that doesn't classify them.
+                let mut c = classify(e);
+                if c == Classification::default() {
+                    c = inner.unwrap_or(c);
+                }
+                (self.exit_code_of(&path, c), Some(c))
+            }
         };
-        let outcome = self.decide_outcome(Exit { command_path: &path, code, error: classification });
+        let outcome = self.outcome_of(Exit { command_path: &path, code, error: classification });
         self.record_outcome(&path, &flags, started_at, start.elapsed(), code, classification, outcome);
+        result
+    }
+
+    /// A `run` made by the handler of another one, which records it: only how
+    /// it classifies its error is kept.
+    fn run_nested<T, E>(
+        &self,
+        matches: &ArgMatches,
+        handler: impl FnOnce(&ArgMatches) -> Result<T, E>,
+        classify: impl FnOnce(&E) -> Classification,
+    ) -> Result<T, E> {
+        let result = handler(matches);
+        if let Err(e) = &result {
+            let c = classify(e);
+            if c != Classification::default() {
+                with_execution(&self.id, |execution| {
+                    execution.classification.get_or_insert(c);
+                });
+            }
+        }
         result
     }
 
@@ -470,12 +673,9 @@ impl Telemetry {
         match &result {
             Ok(_) => service.stop(StopReason::Shutdown, 0),
             Err(e) => {
-                service.stop(StopReason::Error, 1);
                 let c = classify(e);
-                match c.reason {
-                    Some(reason) => self.client.record_error_with_reason(path, c.category, reason),
-                    None => self.client.record_error(path, c.category),
-                }
+                service.stop(StopReason::Error, self.exit_code_of(path, c));
+                self.record_classified(path, c);
             }
         }
         result
@@ -498,8 +698,12 @@ impl Telemetry {
     /// ```
     ///
     /// A non-zero code is also recorded as an error of unknown category, unless
-    /// [`outcome`](Self::outcome) says the command succeeded; use
-    /// [`record_exit_error`](Self::record_exit_error) to classify it.
+    /// [`outcome`](Self::outcome) or [`verdict`](Self::verdict) says the
+    /// command succeeded; use [`record_exit_error`](Self::record_exit_error)
+    /// to classify it.
+    ///
+    /// Inside [`run`](Self::run), on the same thread, the command is recorded
+    /// once: a handler that returns after this call adds nothing.
     pub fn record_exit(&self, matches: &ArgMatches, code: i32) {
         self.record_exit_inner(matches, code, None);
     }
@@ -512,8 +716,11 @@ impl Telemetry {
     }
 
     fn record_exit_inner(&self, matches: &ArgMatches, code: i32, classification: Option<Classification>) {
+        if with_execution(&self.id, |e| std::mem::replace(&mut e.recorded, true)) == Some(true) {
+            return;
+        }
         let (path, flags) = self.describe(matches);
-        let outcome = self.decide_outcome(Exit { command_path: &path, code, error: classification });
+        let outcome = self.outcome_of(Exit { command_path: &path, code, error: classification });
         let error = classification.or_else(|| (code != 0).then(Classification::default));
         self.record_outcome(&path, &flags, std::time::SystemTime::now(), Duration::ZERO, code, error, outcome);
     }
@@ -529,6 +736,12 @@ impl Telemetry {
         error: Option<Classification>,
         outcome: CommandOutcome,
     ) {
+        if !self.is_service(path) {
+            for Callback(end) in &self.command_end {
+                // One that panics must neither break the CLI nor stop the others.
+                let _ = catch_unwind(AssertUnwindSafe(|| end(path)));
+            }
+        }
         self.client.record_command(CommandResult {
             path: path.to_string(),
             flag_names: flags.set.clone(),
@@ -539,10 +752,18 @@ impl Telemetry {
             outcome,
         });
         if let Some(c) = error.filter(|_| outcome != CommandOutcome::Success) {
-            match c.reason {
-                Some(reason) => self.client.record_error_with_reason(path, c.category, reason),
-                None => self.client.record_error(path, c.category),
-            }
+            self.record_classified(path, c);
+        }
+    }
+
+    fn record_classified(&self, path: &str, mut c: Classification) {
+        // A verdict the CLI's outcome function overrode has no reason to send.
+        if c == Classification::VERDICT {
+            c = Classification::default();
+        }
+        match c.reason {
+            Some(reason) => self.client.record_error_with_reason(path, c.category, reason),
+            None => self.client.record_error(path, c.category),
         }
     }
 
@@ -578,13 +799,18 @@ impl Telemetry {
     }
 }
 
+/// The key of a command path (the root's name first), as [`service_key`] gives.
+fn below_root(path: &str) -> String {
+    path.split_whitespace().skip(1).collect::<Vec<_>>().join(".")
+}
+
 fn join_path(root_name: &str, tokens: &[String]) -> String {
     std::iter::once(root_name).chain(tokens.iter().map(String::as_str)).collect::<Vec<_>>().join(" ")
 }
 
 /// The names, never values, of the flags of one run. A flag filled from an
 /// environment variable is in neither list.
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Flags {
     /// The flags the user set on the command line.
     set: Vec<String>,

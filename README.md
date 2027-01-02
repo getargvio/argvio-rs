@@ -309,6 +309,30 @@ let telemetry = Telemetry::new(cli, &client).outcome(|exit| {
 A run declared a success records no error and doesn't count in the error rate.
 Its exit code is still reported. Without clap, set `CommandResult::outcome`.
 
+Most commands need no function. Mark the exit codes that state a result, or
+classify the handler's error as one:
+
+```rust
+// exiting 1 through record_exit is a success
+let telemetry = Telemetry::new(cli, &client).verdict("scan", &[1]);
+
+telemetry.run_classified(&matches, dispatch, |err| match err {
+    MyError::Mismatch => Classification::VERDICT,
+    _ => ErrorCategory::Internal.into(),
+});
+```
+
+An `Err` is recorded with exit code 1. A CLI that exits with another one for
+some errors says which with `exit_code`; it still exits by itself:
+
+```rust
+let telemetry = Telemetry::new(cli, &client)
+    .exit_code(|_path, error| if error.category == ErrorCategory::Network { 2 } else { 1 });
+```
+
+A handler that runs another command through `telemetry.run`, on the same
+thread, records one run, as the command it ran.
+
 ## Steps of a command
 
 A command that does several distinct things (the checks of a scan, the phases
@@ -332,6 +356,10 @@ Each step is a `cli.step.<name>` span under the command's own span. Record
 steps before the command ends (`argvio-clap` records the command for you). At
 most 400 are sent per command, so report a step repeated over many items once,
 with `runs`.
+
+When a step is only complete once the command is over, such as a check run on
+several targets, record it from `Telemetry::command_end`, which runs right
+before the command is recorded, however it ends.
 
 > **Steps are accepted at every tier**, anonymous included, like counters.
 > Names, reasons and findings must be identifiers fixed in your code, never
